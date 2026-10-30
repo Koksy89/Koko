@@ -598,11 +598,11 @@ a 116,000-line engine stays navigable. The page opens framed and readable rather
 zoomed out to a smear — there is a test asserting the opening zoom level, because an
 earlier build shipped one that opened at 8.8%.
 
-## 8. Findings — the eight things it looks for
+## 8. Findings — the thirteen things it looks for
 
 | Finding | What it means | Why it was built in |
 |---|---|---|
-| `UNREACHABLE_ELEMENT` | nothing reaches this code | dead code in a decision engine is either a bug or a maintenance cost; either way you want to know |
+| `UNREACHABLE_ELEMENT` | nothing reaches this code | dead code in a decision engine is either a bug or a maintenance cost; either way you want to know. **READ THE WARNING IN SECTION 12 BEFORE ACTING ON THIS ONE — it currently fires on live code.** |
 | `UNCONSUMED_FEATURE` | you compute this feature and nothing reads it | wasted compute, and often a signal that was silently disconnected in a refactor |
 | `DANGLING_CONFIG_REFERENCE` | a config file names something that doesn't exist | the classic silent failure: the config looks right, the component never loads |
 | `ORPHANED_CONFIG_ELEMENT` | a config key nothing in code reads | stale knobs that look live |
@@ -610,6 +610,11 @@ earlier build shipped one that opened at 8.8%.
 | `SHADOWED_DEFINITION` | two definitions of the same name, one hiding the other | the one you're editing may not be the one that runs |
 | `DUPLICATED_LOGIC` | the same body defined more than once | you will fix the bug in one copy |
 | `DECISION_IRRELEVANT` | real, reachable code that cannot influence any decision | the thing you most want before optimising: effort spent on code that cannot move the outcome |
+| `UNDECLARED_DEPENDENCY` | the code imports a package nothing declares | it works on your machine and fails on a clean one |
+| `MISSING_DEPENDENCY` | something declared is not installed | the import will fail at runtime, not now |
+| `VERSION_CONFLICT` | the installed version does not satisfy what is declared | the subtlest of the five: it imports fine and behaves differently |
+| `UNUSED_DEPENDENCY` | declared and installed, imported nowhere | weight you are carrying for nothing |
+| `INTERPRETER_TOO_OLD` | the code uses syntax this Python cannot parse | see section 8b |
 
 Every finding carries a confidence and a hint. `HEURISTIC` findings are suggestions to
 check, not accusations.
@@ -1125,24 +1130,72 @@ is set. It is not reachable from the shipped file's commands at all.)
 
 Stated plainly, because a doc that only lists strengths is a sales brochure.
 
-1. **One engine at a time.** Amun and RA are analysed independently. If they call into
-   each other, that link is not shown. This is what you asked for; say so if it changes.
-2. **Intent alignment is not reachable from the command line.** The ability to declare
-   "this function is *meant* to do X" and get a verdict (`ALIGNED`, `MISALIGNED`,
-   `UNVERIFIABLE`, `NOT_EXERCISED`, `NO_INTENT`) is fully built and tested as a library,
-   and the viewer knows how to display it — but no command produces `intents.jsonl` or
-   `verdicts.jsonl` yet. It is roughly an hour of work to wire up; ask when you want it.
-3. **External client stubbing is not reachable from the scenarios file.** The harness can
-   replace a declared external client (broker API, database, queue) with a stub or a
-   replay, but that is configured in Python, not JSON. Through the CLI an undeclared
-   client is simply blocked — safe, but it means a scenario that needs a live broker will
-   stop rather than be faked. Ask if you need it.
-4. **Optional model-written prose is not reachable from the CLI.** Facts never came from
-   a model anyway; this only affects descriptive text.
-5. **The two Mode A sandbox limits in section 10.** Not closable from inside; use a
-   container.
-6. **`TARGET_PROFILE.md` is mentioned in one message** but belongs to the development
-   repository. With the single file, use `--entry` and `--sink`.
+### 12.0 THE ONE THAT MATTERS: `UNREACHABLE_ELEMENT` fires on live code
+
+**Do not delete code because Metatron called it unreachable. Verify first.**
+This defect cost the owner three days of removing code that was in use.
+
+Three call patterns do not resolve, so anything reached only through them
+looks dead:
+
+| Pattern | What it is |
+|---|---|
+| `self.machine.is_locked()` | a method called through an instance attribute — one object holding another. Fails in **ordinary methods**, not only in static ones. |
+| `Engine().direct()` | constructing and calling in one expression |
+| `def f(e: Engine)` | a type annotation on a parameter — ignored entirely |
+
+Two things make this worse than a plain limitation:
+
+1. **Metatron already works out the right answer.** For the first and third it
+   records the correct target as a `HEURISTIC` candidate in `unresolved.jsonl`
+   — and then refuses to commit it as an edge. The knowledge is in the file.
+2. **It publishes the finding while holding evidence against it.** When it
+   says an element is unreachable, there may be unresolved calls pointing
+   straight at that element, and the finding does not say so. A finding must
+   never outrank its own evidence. This is the real defect.
+
+**How to check any such finding yourself:** open `unresolved.jsonl` and search
+for the element's id. If a `candidate_ids` entry names it, something probably
+does reach it and the finding is wrong. A tell-tale sign the whole list is
+unreliable: `__init__` appearing on it — every object creation calls that.
+
+STATUS: diagnosed, reproduced, **not yet fixed** in this version.
+
+### 12.1 Other gaps
+
+1. **One engine at a time.** Amun and RA are analysed independently. If they
+   call into each other, that link is not shown. This is what you asked for;
+   say so if it changes.
+2. **A cold run reads your engine twice.** Repeat runs read it once and share
+   it. The first run on a new engine pays for two reads: one stage runs before
+   the cache can be filled, another in a separate process the shared copy
+   cannot reach.
+3. **The intent tests are weak guards.** The feature works, but 30 of its 51
+   tests still pass against a registry that returns nothing. Treat intent
+   output as less battle-tested than the rest.
+4. **The two Mode A sandbox limits in section 10.** Not closable from inside;
+   use a container.
+5. **`TARGET_PROFILE.md` is mentioned in one message** but belongs to the
+   development repository. With the single file, use `--entry` and `--sink`.
+
+### 12.2 Not present at all
+
+Confirmed absent by searching the file, so nobody goes looking:
+
+- **No SQL reading of any kind.** Queries in your code are opaque to it.
+- **No PostgreSQL or database awareness.** The package-version card reads
+  *Python* package metadata as text, so it reports on drivers such as
+  `psycopg` — it is structurally blind to a database *server*.
+
+### 12.3 Previously listed as gaps, now built
+
+Both of these were unreachable from the command line and now are not. If you
+are reading an older copy of this document, it is wrong about them:
+
+- **Intent alignment** — `--intents PATH`, `--propose-intents PATH`, and the
+  run writes `intents.jsonl`, `verdicts.jsonl` and `coverage.json`.
+- **External client stubbing** — stub kinds `blocked`, `record` and `replay`
+  are configurable from the scenarios file, not only from Python.
 
 ---
 
