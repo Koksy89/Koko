@@ -9,6 +9,7 @@ it: the one file an owner downloads stopped being committed, `git status` said
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -34,3 +35,19 @@ def test_every_built_file_in_dist_is_tracked() -> None:
             f"downloads and runs, and it is being ignored -- check the "
             f"exception pattern in .gitignore. A rename did this once before."
         )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="the builder needs Python 3.12+")
+def test_the_shipped_file_is_built_from_this_source(tmp_path: Path) -> None:
+    """A rebuild written to the wrong folder left the old engine in `dist/`,
+    and every other test still passed."""
+    fresh = tmp_path / "built.py"
+    subprocess.run(
+        [sys.executable, "tools/amalgamate.py", "--out", str(fresh)],
+        cwd=REPO, capture_output=True, check=True,
+    )
+    shipped = DIST / "Metatron_Engine_Prototype_v1.py"
+    assert shipped.read_bytes() == fresh.read_bytes(), (
+        "dist/ is out of date; run: python3.12 tools/amalgamate.py --out "
+        "dist/Metatron_Engine_Prototype_v1.py"
+    )

@@ -25,13 +25,13 @@ it inside the safety harness and records what it did. See `docs/STATUS.md`.
 
 ## The whole tool in one file
 
-If you do not want to install anything, take **[`dist/cascade_map.py`](dist/cascade_map.py)**.
+If you do not want to install anything, take **[`dist/Metatron_Engine_Prototype_v1.py`](dist/Metatron_Engine_Prototype_v1.py)**.
 One file, no package, no dependencies beyond the standard library; Python 3.11 or newer.
 
-    python3 cascade_map.py analyze /path/to/your_engine --out out/first
-    python3 cascade_map.py blueprint out/first      # interactive node canvas
-    python3 cascade_map.py view out/first           # the tabular report
-    python3 cascade_map.py trace out/first --scenarios scenarios.json --scenario baseline
+    python3 Metatron_Engine_Prototype_v1.py analyze /path/to/your_engine --out out/first
+    python3 Metatron_Engine_Prototype_v1.py blueprint out/first      # interactive node canvas
+    python3 Metatron_Engine_Prototype_v1.py view out/first           # the tabular report
+    python3 Metatron_Engine_Prototype_v1.py trace out/first --scenarios scenarios.json --scenario baseline
 
 Full A-to-Z documentation for that file — every command, every output, every field, the
 version-control workflow and the known gaps — is in
@@ -45,7 +45,7 @@ ran without complaint and answered differently.
 
 Regenerate it with:
 
-    python3.12 tools/amalgamate.py --out dist/cascade_map.py
+    python3.12 tools/amalgamate.py --out dist/Metatron_Engine_Prototype_v1.py
 
 The builder needs 3.12+ (before 3.12 Python's tokenizer cannot see the names inside
 f-strings, which the rename pass has to); the file it writes runs on 3.11+.

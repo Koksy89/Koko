@@ -76,7 +76,7 @@ import ast
 import builtins as _builtins
 import hashlib
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from json.encoder import encode_basestring_ascii as _quoted
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -107,6 +107,7 @@ from .contracts.interfaces import (
     make_id,
     param_id,
 )
+from .parallel import _record_encoder
 from .parsecache import ParseCache
 from .treewalk import child_nodes, walk_tree
 
@@ -216,12 +217,36 @@ def _edge_hash(
     serialiser's own; `test_edge_hash_matches_the_contract_serialiser` holds
     the two together, since every edge ID depends on it.
     """
+    return _edge_hash_of(
+        kind, _quoted(source), _quoted(target), path, line, col, method, confidence, note
+    )
+
+
+def _edge_hash_of(
+    kind: str, source: str, target: str, path: str, line: int, col: int | None,
+    method: str, confidence: str, note: str,
+) -> str:
+    """`_edge_hash` for a source and target that are already quoted."""
     text = (
         f'{{"col":{"null" if col is None else col},"confidence":"{confidence}",'
         f'"kind":"{kind}","line":{line},"method":"{method}","note":{_quoted(note)},'
-        f'"path":{_quoted(path)},"source":{_quoted(source)},"target":{_quoted(target)}}}'
+        f'"path":{_quoted(path)},"source":{source},"target":{target}}}'
     )
     return hashlib.sha256(text.encode("ascii")).hexdigest()[:16]
+
+
+#: A lineage edge's artifact line with its values left to fill, in the
+#: contract serialiser's (sorted) field order. `add_edge` fills it while the
+#: edge's strings are at hand, which the write stage would otherwise have to
+#: fetch again, cold, a million times. None if the contract's fields are not
+#: the ones `add_edge` knows how to fill; the write stage then does it all.
+_EDGE_LINE: str | None = (
+    '{"id":%s,"kind":%s,"provenance":%s,"source_id":%s,"span":%s,"target_id":%s}'
+    if sorted(f.name for f in fields(LineageEdge))
+    == ["id", "kind", "provenance", "source_id", "span", "target_id"]
+    else None
+)
+_KIND_TEXT = {kind: _quoted(kind) for kind in LineageKind}
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -755,10 +780,17 @@ class LineageTracer:
         self._param_bindings: list[tuple[str, tuple[_Src, ...], SourceSpan, str]] = []
         self._barrier_counts: dict[str, int] = {}
         self._barrier_ordinals: dict[tuple[str, int, int | None, str], str] = {}
-        self._out: dict[str, tuple[tuple[str, str], ...]] = {}
-        self._in: dict[str, tuple[tuple[str, str], ...]] = {}
+        #: One per distinct (method, confidence, span, note), with its text
+        #: and its span's as the artifact holds them. See `add_edge`.
+        self._provenances: dict[
+            tuple[Method, Confidence, int, str], tuple[Provenance, str, str]
+        ] = {}
+        self._encode = _record_encoder()
+        #: Edge ID to that edge's artifact line. See `_EDGE_LINE`.
+        self._lines: dict[str, str] = {}
+        self._out: dict[str, list[LineageEdge]] = {}
+        self._in: dict[str, list[LineageEdge]] = {}
         self._slice_cache: dict[str, Slice] = {}
-        self._edge_conf: dict[str, Confidence] = {}
         self._walk_index: dict[
             str, dict[str, tuple[tuple[str, ...], tuple[str, ...], Confidence]]
         ] = {}
@@ -874,7 +906,9 @@ class LineageTracer:
         ``combine`` over exactly the traversed edges, which is what the caller
         asked for, and ``None`` when no edge was traversed at all.
         """
-        index = self._walk_index_for(direction)
+        backward = direction == "backward"
+        adjacency = self._in if backward else self._out
+        index = self._walk_index.setdefault(direction, {})
         sinks = set(self.sink_ids)
         weakness = _WEAKNESS
         members: set[str] = {root_id}
@@ -891,12 +925,15 @@ class LineageTracer:
                 continue  # a forward slice ends at a decision sink
             entry = index.get(node)
             if entry is None:
-                continue
+                touching = adjacency.get(node)
+                if touching is None:
+                    continue
+                entry = index[node] = _walk_entry(touching, backward)
             neighbours, ids, here = entry
             edge_ids.update(ids)
             if weakest is None or weakness[here] > weakness[weakest]:
                 weakest = here
-            for neighbour in neighbours:  # already sorted
+            for neighbour in neighbours:
                 if neighbour not in members:
                     members.add(neighbour)
                     queue.append(neighbour)
@@ -990,8 +1027,8 @@ class LineageTracer:
         land on them, one hop. "What the decision reads" in this card's terms."""
         readers: set[str] = set()
         for sink in self.sink_ids:
-            for source, _ in self._in.get(sink, ()):
-                readers.add(source)
+            for edge in self._in.get(sink, ()):
+                readers.add(edge.source_id)
         return readers
 
     def decision_slice_roots(self) -> tuple[str, ...]:
@@ -1227,19 +1264,49 @@ class LineageTracer:
         known = self._edge_ids.get(key)
         if known is not None:
             return known
-        edge_id = self._edge_ids[key] = f"@lin:{kind._value_}:{_edge_hash(*key)}"
+        source_text = _quoted(source_id)
+        target_text = _quoted(target_id)
+        digest = _edge_hash_of(
+            key[0], source_text, target_text, key[3], key[4], key[5], key[6], key[7], note
+        )
+        edge_id = self._edge_ids[key] = f"@lin:{kind._value_}:{digest}"
         if edge_id not in self._edges:
+            # Many edges of one statement say the same thing about how they
+            # are known, so they share one record of it. The span is told
+            # apart by identity, which the kept provenance keeps alive.
+            told = (method, confidence, id(span), note)
+            shared = self._provenances.get(told)
+            if shared is None:
+                provenance = Provenance(
+                    method=method, confidence=confidence, span=span, note=note
+                )
+                shared = self._provenances[told] = (
+                    provenance, self._encode(provenance), self._encode(span)
+                )
             self._edges[edge_id] = LineageEdge(
                 id=edge_id,
                 kind=kind,
                 source_id=source_id,
                 target_id=target_id,
-                provenance=Provenance(
-                    method=method, confidence=confidence, span=span, note=note
-                ),
+                provenance=shared[0],
                 span=span,
             )
+            if _EDGE_LINE is not None:
+                self._lines[edge_id] = _EDGE_LINE % (
+                    _quoted(edge_id), _KIND_TEXT[kind], shared[1], source_text,
+                    shared[2], target_text,
+                )
         return edge_id
+
+    def edge_line(self, edge: LineageEdge) -> str | None:
+        """`canonical_dumps(edge)` as kept from when this tracer made the edge.
+
+        None for an edge this tracer did not make, so a caller can always
+        fall back to serialising it.
+        """
+        if self._edges.get(edge.id) is edge:
+            return self._lines.get(edge.id)
+        return None
 
     def add_barrier(
         self, element_id: str, span: SourceSpan, reason: UnresolvedReason,
@@ -1487,53 +1554,51 @@ class LineageTracer:
         return self._function_node(element_id) is not None or self._is_class(element_id)
 
     def _build_adjacency(self) -> None:
-        out: dict[str, list[tuple[str, str]]] = {}
-        into: dict[str, list[tuple[str, str]]] = {}
+        """Each node's edges out and in, in `lineage_edges` order.
+
+        Nothing is sorted and nothing per node is worked out here: a run
+        reads a small part of a million edges, and every reader either asks
+        whether a node is present or folds what it finds into a set.
+        """
+        out: dict[str, list[LineageEdge]] = {}
+        into: dict[str, list[LineageEdge]] = {}
         for edge in self.lineage_edges:
-            out.setdefault(edge.source_id, []).append((edge.target_id, edge.id))
-            out.setdefault(edge.target_id, [])
-            into.setdefault(edge.target_id, []).append((edge.source_id, edge.id))
-            into.setdefault(edge.source_id, [])
-        self._out = {key: tuple(sorted(value)) for key, value in sorted(out.items())}
-        self._in = {key: tuple(sorted(value)) for key, value in sorted(into.items())}
-        # `_freeze` runs twice, and the second run replaces this, so the
-        # per-node walk index is built on demand by `_walk_index_for` rather
-        # than here.
-        self._edge_conf = {
-            edge.id: edge.provenance.confidence for edge in self.lineage_edges
-        }
+            found = out.get(edge.source_id)
+            if found is None:
+                out[edge.source_id] = [edge]
+            else:
+                found.append(edge)
+            found = into.get(edge.target_id)
+            if found is None:
+                into[edge.target_id] = [edge]
+            else:
+                found.append(edge)
+        self._out = out
+        self._in = into
         self._walk_index = {}
 
-    def _walk_index_for(
-        self, direction: str
-    ) -> dict[str, tuple[tuple[str, ...], tuple[str, ...], Confidence]]:
-        """Per-node view of the adjacency a slice walk actually reads.
 
-        A walk wants three things per node and nothing per edge: the
-        neighbours to queue, the edge ids to record, and the weakest
-        confidence among those edges -- `combine` is a minimum, so the minimum
-        over a node's edges can be taken once here instead of once per
-        traversal. Splitting the pairs the same way lets `set.update` absorb a
-        node's edge ids in C rather than one `add` per edge.
-        """
-        built = self._walk_index.get(direction)
-        if built is not None:
-            return built
-        adjacency = self._in if direction == "backward" else self._out
-        edge_conf = self._edge_conf
-        built = {}
-        for key, pairs in adjacency.items():
-            if not pairs:
-                continue
-            edge_ids = tuple([pair[1] for pair in pairs])
-            worst = edge_conf[edge_ids[0]]
-            for edge_id in edge_ids[1:]:
-                here = edge_conf[edge_id]
-                if _WEAKNESS[here] > _WEAKNESS[worst]:
-                    worst = here
-            built[key] = (tuple([pair[0] for pair in pairs]), edge_ids, worst)
-        self._walk_index[direction] = built
-        return built
+def _walk_entry(
+    touching: Sequence[LineageEdge], backward: bool
+) -> tuple[tuple[str, ...], tuple[str, ...], Confidence]:
+    """What a slice walk reads at one node, worked out when first reached.
+
+    A walk wants three things per node and nothing per edge: the neighbours
+    to queue, the edge ids to record, and the weakest confidence among those
+    edges -- `combine` is a minimum, so the minimum over a node's edges can
+    be taken once here instead of once per traversal. Keeping the ids apart
+    lets `set.update` absorb them in C rather than one `add` per edge.
+    """
+    worst = touching[0].provenance.confidence
+    for edge in touching:
+        here = edge.provenance.confidence
+        if here is not worst and _WEAKNESS[here] > _WEAKNESS[worst]:
+            worst = here
+    if backward:
+        neighbours = tuple([edge.source_id for edge in touching])
+    else:
+        neighbours = tuple([edge.target_id for edge in touching])
+    return neighbours, tuple([edge.id for edge in touching]), worst
 
 
 def _config_names(element: Element) -> set[str]:

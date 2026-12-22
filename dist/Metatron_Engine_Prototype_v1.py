@@ -19,7 +19,7 @@ that matters.
 
 from __future__ import annotations
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 from collections import OrderedDict
 from collections import defaultdict
@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from dataclasses import dataclass, field
 from dataclasses import dataclass, field, fields
 from dataclasses import dataclass, field, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, replace
 from dataclasses import dataclass, field, replace
 from dataclasses import dataclass, replace
 from dataclasses import replace
@@ -2969,12 +2970,17 @@ def run_stage(
     payload: Payload | None = None,
     on_unit: Callable[[int, int], None] | None = None,
     min_units_per_worker: int = 1,
+    consume: Callable[[str, Any], None] | None = None,
 ) -> dict[str, Any]:
     """Run every ``(key, arg)`` job through ``fn(opened_payload, arg)``.
 
     Returns ``{key: value}``. **The caller must re-derive its own order from
     the keys.** Nothing about the returned mapping's construction order is
     allowed to reach an artifact.
+
+    With ``consume``, each value is handed to it in job order, exactly once,
+    and nothing is returned: for a stage whose results are too large to hold
+    all at once.
 
     Falls back to in-process, recording why, whenever a pool cannot help or
     cannot start. A failed pool must never become a failed analysis: the work
@@ -3003,7 +3009,9 @@ def run_stage(
                 f"{len(jobs)} unit(s) is too few for {workers} worker(s) to pay "
                 "for their own startup; ran in-process"
             )
-        return _run_in_process(fn, jobs, report, payload=payload, on_unit=on_unit)
+        return _run_in_process(
+            fn, jobs, report, payload=payload, on_unit=on_unit, consume=consume
+        )
 
     effective = min(workers, len(jobs))
     started_at = time.perf_counter()
@@ -3031,12 +3039,20 @@ def run_stage(
         )
         report.wall_seconds = 0.0
         report.unit_seconds.clear()
-        return _run_in_process(fn, jobs, report, payload=payload, on_unit=on_unit)
+        return _run_in_process(
+            fn, jobs, report, payload=payload, on_unit=on_unit, consume=consume
+        )
 
     report.started = effective
     out: dict[str, Any] = {}
-    for result in results:
-        out[result.key] = result.value
+    # Only now, with every unit back: a pool that failed part-way is run
+    # again from the start, and `consume` must see each value once.
+    for index, result in enumerate(results):
+        if consume is None:
+            out[result.key] = result.value
+        else:
+            results[index] = None  # type: ignore[call-overload]
+            consume(result.key, result.value)
         report.unit_seconds[result.key] = result.seconds
     report.wall_seconds = time.perf_counter() - started_at
     report.serial_seconds = sum(report.unit_seconds.values())
@@ -3051,6 +3067,7 @@ def _run_in_process(
     *,
     payload: Payload | None,
     on_unit: Callable[[int, int], None] | None,
+    consume: Callable[[str, Any], None] | None = None,
 ) -> dict[str, Any]:
     """The path everything is debugged on. Must always stay reachable."""
     global _OPENED
@@ -3063,7 +3080,10 @@ def _run_in_process(
     try:
         for done, job in enumerate(jobs, start=1):
             result = task(job)
-            out[result.key] = result.value
+            if consume is None:
+                out[result.key] = result.value
+            else:
+                consume(result.key, result.value)
             report.unit_seconds[result.key] = result.seconds
             if on_unit is not None:
                 on_unit(done, len(jobs))
@@ -3133,14 +3153,18 @@ def _record_encoder() -> Callable[[Any], str]:
     a float included, raises `_Unusual` so the contract serialiser still has
     the only say on it.
 
-    Enum members and spans are shared by many records, so their text is kept.
-    It is found by identity, and `held` keeps those objects alive for as long
-    as the encoder is, so an identity cannot come to mean something else.
+    Enum members, spans and provenances are shared by many records, so their
+    text is kept. It is found by identity, and `held` keeps those objects
+    alive for as long as the encoder is, so an identity cannot come to mean
+    something else.
     """
     plans: dict[type, tuple[str, Callable[[Any], tuple[Any, ...]]]] = {}
-    shared: dict[int, str] = {}
-    held: list[Any] = []
+    # The empty tuple is one object in CPython; where it is not, this entry
+    # is simply never found.
+    held: list[Any] = [None, True, False, ()]
+    shared: dict[int, str] = dict(zip(map(id, held), ("null", "true", "false", "[]")))
     known = shared.get
+    planned = plans.get
 
     def plan_for(kind: type) -> tuple[str, Callable[[Any], tuple[Any, ...]]]:
         if not hasattr(kind, "__dataclass_fields__"):
@@ -3158,35 +3182,49 @@ def _record_encoder() -> Callable[[Any], str]:
         text = known(id(node))
         if text is not None:
             return text
-        if node is None:
-            return "null"
-        if kind is int:
-            return repr(node)
-        if kind is bool:
-            return "true" if node else "false"
-        if kind is tuple or kind is list:
-            return f"[{','.join([encode(item) for item in node])}]"
-        if isinstance(node, StrEnum):
-            text = _quoted(node)
-        elif kind is dict:
-            if any(type(key) is not str for key in node):
-                raise _Unusual
-            return f"{{{','.join([f'{_quoted(k)}:{encode(node[k])}' for k in sorted(node)])}}}"
-        elif kind is set or kind is frozenset:
-            return encode(sorted(node))
-        else:
-            plan = plans.get(kind)
-            if plan is None:
-                plan = plans[kind] = plan_for(kind)
-            line, read = plan
-            text = line % tuple([
-                _quoted(value) if type(value) is str else known(id(value)) or encode(value)
-                for value in read(node)
-            ])
-            if kind is not SourceSpan:
+        # Most of what arrives here is a record or the provenance inside one,
+        # so a type already planned is tried before the rarer shapes.
+        plan = planned(kind)
+        if plan is None:
+            if kind is int:
+                return repr(node)
+            if kind is tuple or kind is list:
+                return "[%s]" % ",".join([
+                    _quoted(item) if type(item) is str else encode(item)
+                    for item in node
+                ])
+            if isinstance(node, StrEnum):
+                text = shared[id(node)] = _quoted(node)
+                held.append(node)
                 return text
-        shared[id(node)] = text
-        held.append(node)
+            if kind is dict:
+                try:
+                    keys = sorted(node)
+                except TypeError:
+                    raise _Unusual from None
+                parts = []
+                for key in keys:
+                    if type(key) is not str:
+                        raise _Unusual
+                    value = node[key]
+                    parts.append(
+                        f"{_quoted(key)}:{_quoted(value)}" if type(value) is str
+                        else f"{_quoted(key)}:{encode(value)}"
+                    )
+                return "{%s}" % ",".join(parts)
+            if kind is set or kind is frozenset:
+                return encode(sorted(node))
+            plan = plans[kind] = plan_for(kind)
+        line, read = plan
+        text = line % tuple([
+            _quoted(value) if (inner := type(value)) is str
+            else repr(value) if inner is int
+            else known(id(value)) or encode(value)
+            for value in read(node)
+        ])
+        if kind is SourceSpan or kind is Provenance:
+            shared[id(node)] = text
+            held.append(node)
         return text
 
     return encode
@@ -3201,11 +3239,21 @@ class _JsonlPayload(Payload):
     a win and a loss.
     """
 
-    __slots__ = ("groups", "sort_key")
+    __slots__ = ("groups", "sort_key", "ready", "encoding", "encoder")
 
-    def __init__(self, groups: Mapping[str, Sequence[Any]], sort_key: str) -> None:
+    def __init__(
+        self,
+        groups: Mapping[str, Sequence[Any]],
+        sort_key: str,
+        ready: Mapping[str, Callable[[Any], str | None]] | None = None,
+    ) -> None:
         self.groups = {name: tuple(records) for name, records in groups.items()}
         self.sort_key = sort_key
+        self.ready = dict(ready or {})
+        # One encoder per artifact, not per chunk: what it remembers is
+        # shared across the whole artifact, and dropped with it.
+        self.encoding = ""
+        self.encoder: Callable[[Any], str] | None = None
 
     def open(self) -> "_JsonlPayload":
         return self
@@ -3224,12 +3272,18 @@ def _jsonl_unit(
     name, start, stop = arg
     sort_key = payload.sort_key
     out: list[tuple[Any, str]] = []
-    encode = _record_encoder()
+    if payload.encoder is None or payload.encoding != name:
+        payload.encoder = _record_encoder()
+        payload.encoding = name
+    encode = payload.encoder
+    ready = payload.ready.get(name)
     for record in payload.groups[name][start:stop]:
-        try:
-            row = encode(record)
-        except _Unusual:
-            row = canonical_dumps(record)
+        row = None if ready is None else ready(record)
+        if row is None:
+            try:
+                row = encode(record)
+            except _Unusual:
+                row = canonical_dumps(record)
         key = getattr(record, sort_key, None)
         if type(key) is not str:
             key = json.loads(row).get(sort_key, "")
@@ -3244,8 +3298,18 @@ def canonical_jsonl_many(
     *,
     sort_key: str = "id",
     on_unit: Callable[[int, int], None] | None = None,
-) -> dict[str, str]:
+    write: Callable[[str, list[str]], Any] | None = None,
+    ready: Mapping[str, Callable[[Any], str | None]] | None = None,
+) -> dict[str, Any]:
     """`{name: canonical_jsonl(records)}` for several artifacts at once.
+
+    With ``write``, each artifact's lines (in order, no line ends) go to
+    ``write(name, lines)`` as soon as that artifact is complete, and what it
+    returns takes the text's place in the result. In one process that keeps
+    a single artifact in memory at a time instead of all of them.
+
+    ``ready[name]`` may give a record's line where its maker already has it,
+    or None; it must be exactly `canonical_dumps` of that record.
 
     **Byte-identical to calling `canonical_jsonl` on each group**, and
     `test_parallel_jsonl_is_byte_identical_at_every_worker_count` is what
@@ -3283,30 +3347,41 @@ def canonical_jsonl_many(
         for index, (start, stop) in enumerate(bounds):
             jobs.append((f"{name}#{index:08d}", (name, start, stop)))
 
-    results = run_stage(
+    out: dict[str, Any] = {}
+    pairs: list[tuple[Any, str]] = []
+
+    def finish(name: str) -> None:
+        pairs.sort()
+        lines = [row for _, row in pairs]
+        pairs.clear()
+        if write is None:
+            out[name] = "".join([f"{row}\n" for row in lines])
+        else:
+            out[name] = write(name, lines)
+
+    def consume(key: str, chunk: list[tuple[Any, str]]) -> None:
+        name, _, index = key.rpartition("#")
+        pairs.extend(chunk)
+        if int(index) + 1 == chunk_counts[name]:
+            finish(name)
+
+    run_stage(
         _jsonl_unit,
         jobs,
         workers,
         report,
-        payload=_JsonlPayload(groups, sort_key),
+        payload=_JsonlPayload(groups, sort_key, ready),
         on_unit=on_unit,
         # A handful of chunks is not worth eight processes; the report says so
         # with the number rather than printing a worker count that bought
         # nothing.
         min_units_per_worker=2,
+        consume=consume,
     )
-
-    out: dict[str, str] = {}
     for name in names:
-        pairs: list[tuple[Any, str]] = []
-        for index in range(chunk_counts[name]):
-            # `pop`, not `get`: the parent holds every artifact's rows at once
-            # and a 437 MB artifact set is not something to keep two copies of.
-            pairs.extend(results.pop(f"{name}#{index:08d}", ()))
-        pairs.sort()
-        out[name] = "".join(f"{row}\n" for _, row in pairs)
-        del pairs
-    return out
+        if not chunk_counts[name]:
+            finish(name)
+    return {name: out[name] for name in names}
 
 
 # ==========================================================================
@@ -4487,8 +4562,36 @@ def _cache__prov_from_dict(d: dict) -> Provenance:
     return Provenance(**d)
 
 
+_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+
+
+def _plain(node: object) -> object:
+    """`dataclasses.asdict(node)` as far as JSON can tell, without the copying.
+
+    `asdict` deep-copies every value, which for 45,000 elements was a third
+    of a first inventory. Nothing here is changed after it is stored, and
+    JSON writes a tuple and a list alike.
+    """
+    kind = type(node)
+    names = _FIELD_NAMES.get(kind)
+    if names is None:
+        if isinstance(node, (tuple, list)):
+            return [_plain(item) for item in node]
+        if isinstance(node, dict):
+            return {key: _plain(value) for key, value in node.items()}
+        if not hasattr(kind, "__dataclass_fields__"):
+            return node
+        fields = dataclasses.fields(node)  # type: ignore[arg-type]
+        names = _FIELD_NAMES[kind] = tuple(f.name for f in fields)
+    out = {}
+    for name in names:
+        value = getattr(node, name)
+        out[name] = value if type(value) is str or value is None else _plain(value)
+    return out
+
+
 def element_to_dict(el: Element) -> dict:
-    return dataclasses.asdict(el)
+    return _plain(el)  # type: ignore[return-value]
 
 
 def element_from_dict(d: dict) -> Element:
@@ -4501,7 +4604,7 @@ def element_from_dict(d: dict) -> Element:
 
 
 def unresolved_to_dict(u: Unresolved) -> dict:
-    return dataclasses.asdict(u)
+    return _plain(u)  # type: ignore[return-value]
 
 
 def unresolved_from_dict(d: dict) -> Unresolved:
@@ -13090,12 +13193,36 @@ def _edge_hash(
     serialiser's own; `test_edge_hash_matches_the_contract_serialiser` holds
     the two together, since every edge ID depends on it.
     """
+    return _edge_hash_of(
+        kind, _quoted(source), _quoted(target), path, line, col, method, confidence, note
+    )
+
+
+def _edge_hash_of(
+    kind: str, source: str, target: str, path: str, line: int, col: int | None,
+    method: str, confidence: str, note: str,
+) -> str:
+    """`_edge_hash` for a source and target that are already quoted."""
     text = (
         f'{{"col":{"null" if col is None else col},"confidence":"{confidence}",'
         f'"kind":"{kind}","line":{line},"method":"{method}","note":{_quoted(note)},'
-        f'"path":{_quoted(path)},"source":{_quoted(source)},"target":{_quoted(target)}}}'
+        f'"path":{_quoted(path)},"source":{source},"target":{target}}}'
     )
     return hashlib.sha256(text.encode("ascii")).hexdigest()[:16]
+
+
+#: A lineage edge's artifact line with its values left to fill, in the
+#: contract serialiser's (sorted) field order. `add_edge` fills it while the
+#: edge's strings are at hand, which the write stage would otherwise have to
+#: fetch again, cold, a million times. None if the contract's fields are not
+#: the ones `add_edge` knows how to fill; the write stage then does it all.
+_EDGE_LINE: str | None = (
+    '{"id":%s,"kind":%s,"provenance":%s,"source_id":%s,"span":%s,"target_id":%s}'
+    if sorted(f.name for f in fields(LineageEdge))
+    == ["id", "kind", "provenance", "source_id", "span", "target_id"]
+    else None
+)
+_KIND_TEXT = {kind: _quoted(kind) for kind in LineageKind}
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -13629,10 +13756,17 @@ class LineageTracer:
         self._param_bindings: list[tuple[str, tuple[_Src, ...], SourceSpan, str]] = []
         self._barrier_counts: dict[str, int] = {}
         self._barrier_ordinals: dict[tuple[str, int, int | None, str], str] = {}
-        self._out: dict[str, tuple[tuple[str, str], ...]] = {}
-        self._in: dict[str, tuple[tuple[str, str], ...]] = {}
+        #: One per distinct (method, confidence, span, note), with its text
+        #: and its span's as the artifact holds them. See `add_edge`.
+        self._provenances: dict[
+            tuple[Method, Confidence, int, str], tuple[Provenance, str, str]
+        ] = {}
+        self._encode = _record_encoder()
+        #: Edge ID to that edge's artifact line. See `_EDGE_LINE`.
+        self._lines: dict[str, str] = {}
+        self._out: dict[str, list[LineageEdge]] = {}
+        self._in: dict[str, list[LineageEdge]] = {}
         self._slice_cache: dict[str, Slice] = {}
-        self._edge_conf: dict[str, Confidence] = {}
         self._walk_index: dict[
             str, dict[str, tuple[tuple[str, ...], tuple[str, ...], Confidence]]
         ] = {}
@@ -13748,7 +13882,9 @@ class LineageTracer:
         ``combine`` over exactly the traversed edges, which is what the caller
         asked for, and ``None`` when no edge was traversed at all.
         """
-        index = self._walk_index_for(direction)
+        backward = direction == "backward"
+        adjacency = self._in if backward else self._out
+        index = self._walk_index.setdefault(direction, {})
         sinks = set(self.sink_ids)
         weakness = _WEAKNESS
         members: set[str] = {root_id}
@@ -13765,12 +13901,15 @@ class LineageTracer:
                 continue  # a forward slice ends at a decision sink
             entry = index.get(node)
             if entry is None:
-                continue
+                touching = adjacency.get(node)
+                if touching is None:
+                    continue
+                entry = index[node] = _walk_entry(touching, backward)
             neighbours, ids, here = entry
             edge_ids.update(ids)
             if weakest is None or weakness[here] > weakness[weakest]:
                 weakest = here
-            for neighbour in neighbours:  # already sorted
+            for neighbour in neighbours:
                 if neighbour not in members:
                     members.add(neighbour)
                     queue.append(neighbour)
@@ -13864,8 +14003,8 @@ class LineageTracer:
         land on them, one hop. "What the decision reads" in this card's terms."""
         readers: set[str] = set()
         for sink in self.sink_ids:
-            for source, _ in self._in.get(sink, ()):
-                readers.add(source)
+            for edge in self._in.get(sink, ()):
+                readers.add(edge.source_id)
         return readers
 
     def decision_slice_roots(self) -> tuple[str, ...]:
@@ -14101,19 +14240,49 @@ class LineageTracer:
         known = self._edge_ids.get(key)
         if known is not None:
             return known
-        edge_id = self._edge_ids[key] = f"@lin:{kind._value_}:{_edge_hash(*key)}"
+        source_text = _quoted(source_id)
+        target_text = _quoted(target_id)
+        digest = _edge_hash_of(
+            key[0], source_text, target_text, key[3], key[4], key[5], key[6], key[7], note
+        )
+        edge_id = self._edge_ids[key] = f"@lin:{kind._value_}:{digest}"
         if edge_id not in self._edges:
+            # Many edges of one statement say the same thing about how they
+            # are known, so they share one record of it. The span is told
+            # apart by identity, which the kept provenance keeps alive.
+            told = (method, confidence, id(span), note)
+            shared = self._provenances.get(told)
+            if shared is None:
+                provenance = Provenance(
+                    method=method, confidence=confidence, span=span, note=note
+                )
+                shared = self._provenances[told] = (
+                    provenance, self._encode(provenance), self._encode(span)
+                )
             self._edges[edge_id] = LineageEdge(
                 id=edge_id,
                 kind=kind,
                 source_id=source_id,
                 target_id=target_id,
-                provenance=Provenance(
-                    method=method, confidence=confidence, span=span, note=note
-                ),
+                provenance=shared[0],
                 span=span,
             )
+            if _EDGE_LINE is not None:
+                self._lines[edge_id] = _EDGE_LINE % (
+                    _quoted(edge_id), _KIND_TEXT[kind], shared[1], source_text,
+                    shared[2], target_text,
+                )
         return edge_id
+
+    def edge_line(self, edge: LineageEdge) -> str | None:
+        """`canonical_dumps(edge)` as kept from when this tracer made the edge.
+
+        None for an edge this tracer did not make, so a caller can always
+        fall back to serialising it.
+        """
+        if self._edges.get(edge.id) is edge:
+            return self._lines.get(edge.id)
+        return None
 
     def add_barrier(
         self, element_id: str, span: SourceSpan, reason: UnresolvedReason,
@@ -14361,53 +14530,51 @@ class LineageTracer:
         return self._function_node(element_id) is not None or self._is_class(element_id)
 
     def _build_adjacency(self) -> None:
-        out: dict[str, list[tuple[str, str]]] = {}
-        into: dict[str, list[tuple[str, str]]] = {}
+        """Each node's edges out and in, in `lineage_edges` order.
+
+        Nothing is sorted and nothing per node is worked out here: a run
+        reads a small part of a million edges, and every reader either asks
+        whether a node is present or folds what it finds into a set.
+        """
+        out: dict[str, list[LineageEdge]] = {}
+        into: dict[str, list[LineageEdge]] = {}
         for edge in self.lineage_edges:
-            out.setdefault(edge.source_id, []).append((edge.target_id, edge.id))
-            out.setdefault(edge.target_id, [])
-            into.setdefault(edge.target_id, []).append((edge.source_id, edge.id))
-            into.setdefault(edge.source_id, [])
-        self._out = {key: tuple(sorted(value)) for key, value in sorted(out.items())}
-        self._in = {key: tuple(sorted(value)) for key, value in sorted(into.items())}
-        # `_freeze` runs twice, and the second run replaces this, so the
-        # per-node walk index is built on demand by `_walk_index_for` rather
-        # than here.
-        self._edge_conf = {
-            edge.id: edge.provenance.confidence for edge in self.lineage_edges
-        }
+            found = out.get(edge.source_id)
+            if found is None:
+                out[edge.source_id] = [edge]
+            else:
+                found.append(edge)
+            found = into.get(edge.target_id)
+            if found is None:
+                into[edge.target_id] = [edge]
+            else:
+                found.append(edge)
+        self._out = out
+        self._in = into
         self._walk_index = {}
 
-    def _walk_index_for(
-        self, direction: str
-    ) -> dict[str, tuple[tuple[str, ...], tuple[str, ...], Confidence]]:
-        """Per-node view of the adjacency a slice walk actually reads.
 
-        A walk wants three things per node and nothing per edge: the
-        neighbours to queue, the edge ids to record, and the weakest
-        confidence among those edges -- `combine` is a minimum, so the minimum
-        over a node's edges can be taken once here instead of once per
-        traversal. Splitting the pairs the same way lets `set.update` absorb a
-        node's edge ids in C rather than one `add` per edge.
-        """
-        built = self._walk_index.get(direction)
-        if built is not None:
-            return built
-        adjacency = self._in if direction == "backward" else self._out
-        edge_conf = self._edge_conf
-        built = {}
-        for key, pairs in adjacency.items():
-            if not pairs:
-                continue
-            edge_ids = tuple([pair[1] for pair in pairs])
-            worst = edge_conf[edge_ids[0]]
-            for edge_id in edge_ids[1:]:
-                here = edge_conf[edge_id]
-                if _WEAKNESS[here] > _WEAKNESS[worst]:
-                    worst = here
-            built[key] = (tuple([pair[0] for pair in pairs]), edge_ids, worst)
-        self._walk_index[direction] = built
-        return built
+def _walk_entry(
+    touching: Sequence[LineageEdge], backward: bool
+) -> tuple[tuple[str, ...], tuple[str, ...], Confidence]:
+    """What a slice walk reads at one node, worked out when first reached.
+
+    A walk wants three things per node and nothing per edge: the neighbours
+    to queue, the edge ids to record, and the weakest confidence among those
+    edges -- `combine` is a minimum, so the minimum over a node's edges can
+    be taken once here instead of once per traversal. Keeping the ids apart
+    lets `set.update` absorb them in C rather than one `add` per edge.
+    """
+    worst = touching[0].provenance.confidence
+    for edge in touching:
+        here = edge.provenance.confidence
+        if here is not worst and _WEAKNESS[here] > _WEAKNESS[worst]:
+            worst = here
+    if backward:
+        neighbours = tuple([edge.source_id for edge in touching])
+    else:
+        neighbours = tuple([edge.target_id for edge in touching])
+    return neighbours, tuple([edge.id for edge in touching]), worst
 
 
 def _config_names(element: Element) -> set[str]:
@@ -41220,6 +41387,30 @@ def _write(out_dir: Path, name: str, text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+#: Lines joined, hashed and written at a time. Large enough that the calls
+#: are few, small enough that no artifact is ever held as one string.
+_WRITE_LINES = 20_000
+
+
+def _write_lines(out_dir: Path, name: str, lines: Sequence[str]) -> tuple[str, int]:
+    """Write one artifact from its lines; return its content hash and size.
+
+    The same bytes, hash and size as `_write` of the joined text, without
+    building that text: the largest artifact is several hundred megabytes.
+    """
+    path = out_dir / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("wb") as handle:
+        for start in range(0, len(lines), _WRITE_LINES):
+            data = ("\n".join(lines[start : start + _WRITE_LINES]) + "\n").encode("utf-8")
+            digest.update(data)
+            handle.write(data)
+            size += len(data)
+    return digest.hexdigest(), size
+
+
 def _target_hashes(root: Path) -> dict[str, str]:
     """Content hash per target file, by POSIX path relative to the root.
 
@@ -41847,7 +42038,7 @@ def analyze(
     # `canonical_jsonl_many` is byte-identical to `canonical_jsonl` per group
     # and there is a test that fails if it ever stops being.
     write_report = pipeline.add(StageReport(stage="write"))
-    payloads = canonical_jsonl_many(
+    written = canonical_jsonl_many(
         {
             "elements.jsonl": elements,
             "edges.jsonl": edges,
@@ -41876,12 +42067,11 @@ def analyze(
         worker_count,
         write_report,
         on_unit=bar.sub,
+        write=functools.partial(_write_lines, out_dir),
+        ready={"lineage.jsonl": tracer.edge_line},
     )
-    for name in sorted(payloads):
-        payload = payloads.pop(name)
-        artifacts[name] = _write(out_dir, name, payload)
-        artifact_bytes[name] = len(payload.encode("utf-8"))
-        del payload
+    for name in sorted(written):
+        artifacts[name], artifact_bytes[name] = written[name]
 
     # Only `slices.jsonl` is REFUSED on size, because it is the only artifact
     # quadratic in OUTPUT. The rest are linear in the target -- one record per

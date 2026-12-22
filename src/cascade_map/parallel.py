@@ -65,7 +65,7 @@ from json.encoder import encode_basestring_ascii as _quoted
 from operator import attrgetter
 from typing import Any
 
-from .contracts.interfaces import SourceSpan, canonical_dumps
+from .contracts.interfaces import Provenance, SourceSpan, canonical_dumps
 
 __all__ = [
     "GAIN_FLOOR",
@@ -459,12 +459,17 @@ def run_stage(
     payload: Payload | None = None,
     on_unit: Callable[[int, int], None] | None = None,
     min_units_per_worker: int = 1,
+    consume: Callable[[str, Any], None] | None = None,
 ) -> dict[str, Any]:
     """Run every ``(key, arg)`` job through ``fn(opened_payload, arg)``.
 
     Returns ``{key: value}``. **The caller must re-derive its own order from
     the keys.** Nothing about the returned mapping's construction order is
     allowed to reach an artifact.
+
+    With ``consume``, each value is handed to it in job order, exactly once,
+    and nothing is returned: for a stage whose results are too large to hold
+    all at once.
 
     Falls back to in-process, recording why, whenever a pool cannot help or
     cannot start. A failed pool must never become a failed analysis: the work
@@ -493,7 +498,9 @@ def run_stage(
                 f"{len(jobs)} unit(s) is too few for {workers} worker(s) to pay "
                 "for their own startup; ran in-process"
             )
-        return _run_in_process(fn, jobs, report, payload=payload, on_unit=on_unit)
+        return _run_in_process(
+            fn, jobs, report, payload=payload, on_unit=on_unit, consume=consume
+        )
 
     effective = min(workers, len(jobs))
     started_at = time.perf_counter()
@@ -521,12 +528,20 @@ def run_stage(
         )
         report.wall_seconds = 0.0
         report.unit_seconds.clear()
-        return _run_in_process(fn, jobs, report, payload=payload, on_unit=on_unit)
+        return _run_in_process(
+            fn, jobs, report, payload=payload, on_unit=on_unit, consume=consume
+        )
 
     report.started = effective
     out: dict[str, Any] = {}
-    for result in results:
-        out[result.key] = result.value
+    # Only now, with every unit back: a pool that failed part-way is run
+    # again from the start, and `consume` must see each value once.
+    for index, result in enumerate(results):
+        if consume is None:
+            out[result.key] = result.value
+        else:
+            results[index] = None  # type: ignore[call-overload]
+            consume(result.key, result.value)
         report.unit_seconds[result.key] = result.seconds
     report.wall_seconds = time.perf_counter() - started_at
     report.serial_seconds = sum(report.unit_seconds.values())
@@ -541,6 +556,7 @@ def _run_in_process(
     *,
     payload: Payload | None,
     on_unit: Callable[[int, int], None] | None,
+    consume: Callable[[str, Any], None] | None = None,
 ) -> dict[str, Any]:
     """The path everything is debugged on. Must always stay reachable."""
     global _OPENED
@@ -553,7 +569,10 @@ def _run_in_process(
     try:
         for done, job in enumerate(jobs, start=1):
             result = task(job)
-            out[result.key] = result.value
+            if consume is None:
+                out[result.key] = result.value
+            else:
+                consume(result.key, result.value)
             report.unit_seconds[result.key] = result.seconds
             if on_unit is not None:
                 on_unit(done, len(jobs))
@@ -623,14 +642,18 @@ def _record_encoder() -> Callable[[Any], str]:
     a float included, raises `_Unusual` so the contract serialiser still has
     the only say on it.
 
-    Enum members and spans are shared by many records, so their text is kept.
-    It is found by identity, and `held` keeps those objects alive for as long
-    as the encoder is, so an identity cannot come to mean something else.
+    Enum members, spans and provenances are shared by many records, so their
+    text is kept. It is found by identity, and `held` keeps those objects
+    alive for as long as the encoder is, so an identity cannot come to mean
+    something else.
     """
     plans: dict[type, tuple[str, Callable[[Any], tuple[Any, ...]]]] = {}
-    shared: dict[int, str] = {}
-    held: list[Any] = []
+    # The empty tuple is one object in CPython; where it is not, this entry
+    # is simply never found.
+    held: list[Any] = [None, True, False, ()]
+    shared: dict[int, str] = dict(zip(map(id, held), ("null", "true", "false", "[]")))
     known = shared.get
+    planned = plans.get
 
     def plan_for(kind: type) -> tuple[str, Callable[[Any], tuple[Any, ...]]]:
         if not hasattr(kind, "__dataclass_fields__"):
@@ -648,35 +671,49 @@ def _record_encoder() -> Callable[[Any], str]:
         text = known(id(node))
         if text is not None:
             return text
-        if node is None:
-            return "null"
-        if kind is int:
-            return repr(node)
-        if kind is bool:
-            return "true" if node else "false"
-        if kind is tuple or kind is list:
-            return f"[{','.join([encode(item) for item in node])}]"
-        if isinstance(node, StrEnum):
-            text = _quoted(node)
-        elif kind is dict:
-            if any(type(key) is not str for key in node):
-                raise _Unusual
-            return f"{{{','.join([f'{_quoted(k)}:{encode(node[k])}' for k in sorted(node)])}}}"
-        elif kind is set or kind is frozenset:
-            return encode(sorted(node))
-        else:
-            plan = plans.get(kind)
-            if plan is None:
-                plan = plans[kind] = plan_for(kind)
-            line, read = plan
-            text = line % tuple([
-                _quoted(value) if type(value) is str else known(id(value)) or encode(value)
-                for value in read(node)
-            ])
-            if kind is not SourceSpan:
+        # Most of what arrives here is a record or the provenance inside one,
+        # so a type already planned is tried before the rarer shapes.
+        plan = planned(kind)
+        if plan is None:
+            if kind is int:
+                return repr(node)
+            if kind is tuple or kind is list:
+                return "[%s]" % ",".join([
+                    _quoted(item) if type(item) is str else encode(item)
+                    for item in node
+                ])
+            if isinstance(node, StrEnum):
+                text = shared[id(node)] = _quoted(node)
+                held.append(node)
                 return text
-        shared[id(node)] = text
-        held.append(node)
+            if kind is dict:
+                try:
+                    keys = sorted(node)
+                except TypeError:
+                    raise _Unusual from None
+                parts = []
+                for key in keys:
+                    if type(key) is not str:
+                        raise _Unusual
+                    value = node[key]
+                    parts.append(
+                        f"{_quoted(key)}:{_quoted(value)}" if type(value) is str
+                        else f"{_quoted(key)}:{encode(value)}"
+                    )
+                return "{%s}" % ",".join(parts)
+            if kind is set or kind is frozenset:
+                return encode(sorted(node))
+            plan = plans[kind] = plan_for(kind)
+        line, read = plan
+        text = line % tuple([
+            _quoted(value) if (inner := type(value)) is str
+            else repr(value) if inner is int
+            else known(id(value)) or encode(value)
+            for value in read(node)
+        ])
+        if kind is SourceSpan or kind is Provenance:
+            shared[id(node)] = text
+            held.append(node)
         return text
 
     return encode
@@ -691,11 +728,21 @@ class _JsonlPayload(Payload):
     a win and a loss.
     """
 
-    __slots__ = ("groups", "sort_key")
+    __slots__ = ("groups", "sort_key", "ready", "encoding", "encoder")
 
-    def __init__(self, groups: Mapping[str, Sequence[Any]], sort_key: str) -> None:
+    def __init__(
+        self,
+        groups: Mapping[str, Sequence[Any]],
+        sort_key: str,
+        ready: Mapping[str, Callable[[Any], str | None]] | None = None,
+    ) -> None:
         self.groups = {name: tuple(records) for name, records in groups.items()}
         self.sort_key = sort_key
+        self.ready = dict(ready or {})
+        # One encoder per artifact, not per chunk: what it remembers is
+        # shared across the whole artifact, and dropped with it.
+        self.encoding = ""
+        self.encoder: Callable[[Any], str] | None = None
 
     def open(self) -> "_JsonlPayload":
         return self
@@ -714,12 +761,18 @@ def _jsonl_unit(
     name, start, stop = arg
     sort_key = payload.sort_key
     out: list[tuple[Any, str]] = []
-    encode = _record_encoder()
+    if payload.encoder is None or payload.encoding != name:
+        payload.encoder = _record_encoder()
+        payload.encoding = name
+    encode = payload.encoder
+    ready = payload.ready.get(name)
     for record in payload.groups[name][start:stop]:
-        try:
-            row = encode(record)
-        except _Unusual:
-            row = canonical_dumps(record)
+        row = None if ready is None else ready(record)
+        if row is None:
+            try:
+                row = encode(record)
+            except _Unusual:
+                row = canonical_dumps(record)
         key = getattr(record, sort_key, None)
         if type(key) is not str:
             key = json.loads(row).get(sort_key, "")
@@ -734,8 +787,18 @@ def canonical_jsonl_many(
     *,
     sort_key: str = "id",
     on_unit: Callable[[int, int], None] | None = None,
-) -> dict[str, str]:
+    write: Callable[[str, list[str]], Any] | None = None,
+    ready: Mapping[str, Callable[[Any], str | None]] | None = None,
+) -> dict[str, Any]:
     """`{name: canonical_jsonl(records)}` for several artifacts at once.
+
+    With ``write``, each artifact's lines (in order, no line ends) go to
+    ``write(name, lines)`` as soon as that artifact is complete, and what it
+    returns takes the text's place in the result. In one process that keeps
+    a single artifact in memory at a time instead of all of them.
+
+    ``ready[name]`` may give a record's line where its maker already has it,
+    or None; it must be exactly `canonical_dumps` of that record.
 
     **Byte-identical to calling `canonical_jsonl` on each group**, and
     `test_parallel_jsonl_is_byte_identical_at_every_worker_count` is what
@@ -773,27 +836,38 @@ def canonical_jsonl_many(
         for index, (start, stop) in enumerate(bounds):
             jobs.append((f"{name}#{index:08d}", (name, start, stop)))
 
-    results = run_stage(
+    out: dict[str, Any] = {}
+    pairs: list[tuple[Any, str]] = []
+
+    def finish(name: str) -> None:
+        pairs.sort()
+        lines = [row for _, row in pairs]
+        pairs.clear()
+        if write is None:
+            out[name] = "".join([f"{row}\n" for row in lines])
+        else:
+            out[name] = write(name, lines)
+
+    def consume(key: str, chunk: list[tuple[Any, str]]) -> None:
+        name, _, index = key.rpartition("#")
+        pairs.extend(chunk)
+        if int(index) + 1 == chunk_counts[name]:
+            finish(name)
+
+    run_stage(
         _jsonl_unit,
         jobs,
         workers,
         report,
-        payload=_JsonlPayload(groups, sort_key),
+        payload=_JsonlPayload(groups, sort_key, ready),
         on_unit=on_unit,
         # A handful of chunks is not worth eight processes; the report says so
         # with the number rather than printing a worker count that bought
         # nothing.
         min_units_per_worker=2,
+        consume=consume,
     )
-
-    out: dict[str, str] = {}
     for name in names:
-        pairs: list[tuple[Any, str]] = []
-        for index in range(chunk_counts[name]):
-            # `pop`, not `get`: the parent holds every artifact's rows at once
-            # and a 437 MB artifact set is not something to keep two copies of.
-            pairs.extend(results.pop(f"{name}#{index:08d}", ()))
-        pairs.sort()
-        out[name] = "".join(f"{row}\n" for _, row in pairs)
-        del pairs
-    return out
+        if not chunk_counts[name]:
+            finish(name)
+    return {name: out[name] for name in names}

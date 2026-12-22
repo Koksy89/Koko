@@ -35,8 +35,36 @@ def _prov_from_dict(d: dict) -> Provenance:
     return Provenance(**d)
 
 
+_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+
+
+def _plain(node: object) -> object:
+    """`dataclasses.asdict(node)` as far as JSON can tell, without the copying.
+
+    `asdict` deep-copies every value, which for 45,000 elements was a third
+    of a first inventory. Nothing here is changed after it is stored, and
+    JSON writes a tuple and a list alike.
+    """
+    kind = type(node)
+    names = _FIELD_NAMES.get(kind)
+    if names is None:
+        if isinstance(node, (tuple, list)):
+            return [_plain(item) for item in node]
+        if isinstance(node, dict):
+            return {key: _plain(value) for key, value in node.items()}
+        if not hasattr(kind, "__dataclass_fields__"):
+            return node
+        fields = dataclasses.fields(node)  # type: ignore[arg-type]
+        names = _FIELD_NAMES[kind] = tuple(f.name for f in fields)
+    out = {}
+    for name in names:
+        value = getattr(node, name)
+        out[name] = value if type(value) is str or value is None else _plain(value)
+    return out
+
+
 def element_to_dict(el: Element) -> dict:
-    return dataclasses.asdict(el)
+    return _plain(el)  # type: ignore[return-value]
 
 
 def element_from_dict(d: dict) -> Element:
@@ -49,7 +77,7 @@ def element_from_dict(d: dict) -> Element:
 
 
 def unresolved_to_dict(u: Unresolved) -> dict:
-    return dataclasses.asdict(u)
+    return _plain(u)  # type: ignore[return-value]
 
 
 def unresolved_from_dict(d: dict) -> Unresolved:

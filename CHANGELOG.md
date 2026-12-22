@@ -14,6 +14,33 @@ Versions before 1.0.0 all reported `0.0.0` and cannot be told apart.
 
 ---
 
+## 1.3.0 — fast on macOS too
+
+The output is unchanged: every artifact is byte-identical to 1.1.1 on four
+targets, including the 14.4 MB stand-in file described under 1.2.0.
+
+1.2.0 was timed only the way Linux starts worker processes. macOS starts them
+empty, so every record had to be copied to every worker before it could be
+written. Timed the macOS way (on the same Linux machine, 4 workers, repeat run):
+
+| Target | 1.1.1 | 1.3.0 |
+|---|---|---|
+| 14.4 MB single file | 195s | 44s |
+
+Peak memory on that file is 2.6 GB.
+
+- Records are written by worker processes only where those share memory with
+  the main one. Elsewhere one process writes them.
+- Each artifact is sorted, hashed and written in pieces as it completes. They
+  used to be held in memory together, about 900 MB of text.
+- The lineage stage keeps each link's output line when it makes the link, and
+  works out a node's neighbours only when a search reaches it.
+- The syntax tree is walked by a faster routine, and the inventory and
+  dependency stages now share the one parse with the others.
+- A first run no longer deep-copies every element to store it.
+
+---
+
 ## 1.2.0 — the same map in about half the time
 
 The output is unchanged: every artifact is byte-identical to 1.1.1 on four

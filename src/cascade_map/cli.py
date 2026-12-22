@@ -318,6 +318,30 @@ def _write(out_dir: Path, name: str, text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+#: Lines joined, hashed and written at a time. Large enough that the calls
+#: are few, small enough that no artifact is ever held as one string.
+_WRITE_LINES = 20_000
+
+
+def _write_lines(out_dir: Path, name: str, lines: Sequence[str]) -> tuple[str, int]:
+    """Write one artifact from its lines; return its content hash and size.
+
+    The same bytes, hash and size as `_write` of the joined text, without
+    building that text: the largest artifact is several hundred megabytes.
+    """
+    path = out_dir / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("wb") as handle:
+        for start in range(0, len(lines), _WRITE_LINES):
+            data = ("\n".join(lines[start : start + _WRITE_LINES]) + "\n").encode("utf-8")
+            digest.update(data)
+            handle.write(data)
+            size += len(data)
+    return digest.hexdigest(), size
+
+
 def _target_hashes(root: Path) -> dict[str, str]:
     """Content hash per target file, by POSIX path relative to the root.
 
@@ -955,7 +979,7 @@ def analyze(
     # `canonical_jsonl_many` is byte-identical to `canonical_jsonl` per group
     # and there is a test that fails if it ever stops being.
     write_report = pipeline.add(StageReport(stage="write"))
-    payloads = canonical_jsonl_many(
+    written = canonical_jsonl_many(
         {
             "elements.jsonl": elements,
             "edges.jsonl": edges,
@@ -984,12 +1008,11 @@ def analyze(
         worker_count,
         write_report,
         on_unit=bar.sub,
+        write=functools.partial(_write_lines, out_dir),
+        ready={"lineage.jsonl": tracer.edge_line},
     )
-    for name in sorted(payloads):
-        payload = payloads.pop(name)
-        artifacts[name] = _write(out_dir, name, payload)
-        artifact_bytes[name] = len(payload.encode("utf-8"))
-        del payload
+    for name in sorted(written):
+        artifacts[name], artifact_bytes[name] = written[name]
 
     # Only `slices.jsonl` is REFUSED on size, because it is the only artifact
     # quadratic in OUTPUT. The rest are linear in the target -- one record per
