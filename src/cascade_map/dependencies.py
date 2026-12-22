@@ -64,6 +64,8 @@ from cascade_map.contracts.interfaces import (
     Unresolved,
     UnresolvedReason,
 )
+from cascade_map.parsecache import ParseCache
+from cascade_map.treewalk import walk_tree
 
 __all__ = [
     "Dependencies",
@@ -84,15 +86,12 @@ MAX_MANIFEST_BYTES = 1_000_000
 #: interpreter requirements were never read, and the map said so in a way
 #: that read as "this file is not described at all".
 #:
-#: Measured on that file, on this machine, Python 3.12 (see the builder's
-#: report for the run): read 0.31 s, `ast.parse` 23.6 s, the scan's four
-#: `ast.walk` passes 3.0 s -- 30.9 s in total -- for a peak RSS of 679 MB
-#: over 895,811 AST nodes. The limit is set at 20 MB, which is that
-#: measurement plus the headroom of one more chapter of the same engine:
-#: roughly 42 s and under 1 GB, which is a cost a once-per-analysis scan
-#: can pay. It is not raised further, because `ast.parse` cost and memory
-#: both grow with the file and an analysis that is OOM-killed reports
-#: nothing at all.
+#: Measured on that file: `ast.parse` takes 23.6 s and 679 MB on its own. An
+#: `analyze` run shares one tree between stages, so there this scan costs one
+#: pass over it. The limit is 20 MB, that file plus the headroom of one more
+#: chapter of the same engine. It is not raised further, because parse time
+#: and memory both grow with the file and an analysis that is OOM-killed
+#: reports nothing at all.
 #:
 #: Card 1 has its own, separate limit for inventory (16 MB, and it did read
 #: this file). Override this one with `--max-source-mb`.
@@ -1626,16 +1625,15 @@ def _attribute_chain(node: ast.AST) -> list[str] | None:
     return None
 
 
-def _scan_source(rel_path: str, text: str) -> _FileScan:
+def _scan_source(rel_path: str, tree: ast.Module) -> _FileScan:
     """Imports, third-party attribute paths and grammar features in one file.
 
-    The file is parsed with :mod:`ast`. Nothing in it is imported, executed or
-    evaluated.
+    Nothing in the file is imported, executed or evaluated.
     """
     scan = _FileScan(path=rel_path)
-    tree = ast.parse(text)
+    nodes = walk_tree(tree)
 
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 bound = alias.asname or alias.name.split(".")[0]
@@ -1653,11 +1651,11 @@ def _scan_source(rel_path: str, text: str) -> _FileScan:
                 scan.binding_lines.setdefault(bound, node.lineno)
 
     inner: set[int] = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Attribute):
             inner.add(id(node.value))
 
-    for node in ast.walk(tree):
+    for node in nodes:
         chain: list[str] | None = None
         if isinstance(node, ast.Attribute) and id(node) not in inner:
             chain = _attribute_chain(node)
@@ -1679,7 +1677,7 @@ def _scan_source(rel_path: str, text: str) -> _FileScan:
             )
         )
 
-    for node in ast.walk(tree):
+    for node in nodes:
         feature = _feature_of(node)
         if feature is None:
             continue
@@ -1754,8 +1752,10 @@ class Dependencies:
         edges: Sequence[Edge] = (),
         reachability: Sequence[Reachability] = (),
         max_source_bytes: int = MAX_SOURCE_BYTES,
+        parse_cache: ParseCache | None = None,
     ) -> None:
         self.root = Path(root)
+        self._parse_cache = ParseCache(0) if parse_cache is None else parse_cache
         self.environment_root = Path(environment_root) if environment_root else None
         #: The per-file byte limit this run scans under. Stated in every
         #: record it causes, together with the flag that raises it.
@@ -1768,6 +1768,7 @@ class Dependencies:
         self._manifest: _ManifestReader | None = None
         self._environment: _EnvironmentReader | None = None
         self._scans: dict[str, _FileScan] | None = None
+        self._owners: dict[str, list[str]] = {}
         self._requirements: tuple[PackageRequirement, ...] | None = None
         self._installed: tuple[InstalledPackage, ...] | None = None
         self._usage: tuple[PackageUsage, ...] | None = None
@@ -2019,7 +2020,7 @@ class Dependencies:
                 )
                 continue
             try:
-                scans[rel] = _scan_source(rel, text)
+                scans[rel] = _scan_source(rel, self._parse_cache.parse(rel, text))
             except SyntaxError as exc:
                 self._unresolved.append(
                     Unresolved(
@@ -2079,6 +2080,17 @@ class Dependencies:
                 )
         return by_site
 
+    def _line_owners(self, spans: Sequence[tuple[int, int, str]]) -> list[str]:
+        """The innermost of *spans* at each line; "" where there is none.
+
+        Drawn in order of (start, longest first, id), so what is drawn last
+        over a line is the innermost span there.
+        """
+        owners = [""] * (max((end for _, end, _ in spans), default=0) + 1)
+        for start, end, element_id in sorted(spans, key=lambda s: (s[0], -s[1], s[2])):
+            owners[start : end + 1] = [element_id] * (end + 1 - start)
+        return owners
+
     def _innermost(
         self,
         containers: dict[str, list[tuple[int, int, str]]],
@@ -2091,14 +2103,11 @@ class Dependencies:
         Derived from card 1's own spans rather than by re-deriving card 1's
         naming: this card never mints an element ID.
         """
-        best: tuple[int, int, str] | None = None
-        for start, end, element_id in containers.get(path, ()):
-            if start <= line <= end:
-                if best is None or (start, -end, element_id) > (best[0], -best[1], best[2]):
-                    best = (start, end, element_id)
-        if best is not None:
-            return best[2]
-        return modules.get(path, "")
+        owners = self._owners.get(path)
+        if owners is None:
+            owners = self._owners[path] = self._line_owners(containers.get(path, ()))
+        owner = owners[line] if 0 <= line < len(owners) else ""
+        return owner or modules.get(path, "")
 
     # -- the join --------------------------------------------------------
 

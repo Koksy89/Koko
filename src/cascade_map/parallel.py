@@ -52,7 +52,9 @@ worse than a slow one.
 
 from __future__ import annotations
 
+import gc
 import json
+import multiprocessing
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -60,15 +62,15 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from json.encoder import encode_basestring_ascii as _quoted
+from operator import attrgetter
 from typing import Any
 
-from .contracts.interfaces import canonical_dumps
+from .contracts.interfaces import SourceSpan, canonical_dumps
 
 __all__ = [
     "GAIN_FLOOR",
     "MAX_WORKERS",
     "Payload",
-    "BackgroundUnit",
     "PipelineReport",
     "StageReport",
     "UnitResult",
@@ -169,11 +171,6 @@ class StageReport:
     #: a stage silently left serial reads as a stage that had nothing to gain.
     not_parallelised_reason: str = ""
 
-    #: The stage this one ran alongside. Set when a WHOLE stage was started in
-    #: a second process because it reads none of the other's output -- the one
-    #: kind of parallelism that still helps a target which is a single module.
-    overlapped_with: str = ""
-
     largest_unit_key: str = ""
     largest_unit_seconds: float = 0.0
     skipped_reason: str = ""
@@ -265,12 +262,6 @@ def render_stage_line(report: StageReport) -> str:
     """
     name = f"  {report.stage:<13}"
     total = report.total_seconds or report.wall_seconds
-    if report.overlapped_with and report.started > 0 and not report.skipped_reason:
-        return (
-            f"{name}{'overlapped':<24}"
-            f"({report.serial_seconds:.1f}s of work, {total:.1f}s of it waited "
-            f"for; ran alongside {report.overlapped_with})"
-        )
     if report.sequential_by_nature:
         return f"{name}{'sequential by nature':<24}({total:.1f}s)"
     if report.not_parallelised_reason:
@@ -323,8 +314,6 @@ class PipelineReport:
     @staticmethod
     def _spread(stage: StageReport) -> bool:
         """Whether a worker count can touch this stage at all."""
-        if stage.overlapped_with and not stage.skipped_reason:
-            return True
         return not stage.sequential_by_nature and not stage.not_parallelised_reason
 
     @property
@@ -371,7 +360,6 @@ def render_pipeline_report(report: PipelineReport) -> str:
         for s in report.stages
         if not s.sequential_by_nature
         and not s.not_parallelised_reason
-        and not s.overlapped_with
         and s.started > 1
         and not s.helped
     ]
@@ -415,6 +403,9 @@ _OPENED: Any = None
 
 def _init_worker(payload: Payload | None) -> None:
     global _OPENED
+    # A worker lives for one stage and keeps nearly all it makes until the end,
+    # so the cycle collector would only re-read it all. See `cli._without_gc`.
+    gc.disable()
     _OPENED = None if payload is None else payload.open()
 
 
@@ -620,49 +611,75 @@ JSONL_MIN_RECORDS_FOR_POOL = 20_000
 
 
 class _Unusual(Exception):
-    """A value `_encode` does not handle; `canonical_dumps` decides it."""
+    """A value `_record_encoder` does not handle; `canonical_dumps` decides it."""
 
 
-_FIELD_NAMES: dict[type, tuple[tuple[str, str], ...]] = {}
-
-
-def _encode(node: Any) -> str:
-    """`canonical_dumps(node)`, for the types artifact records are made of.
+def _record_encoder() -> Callable[[Any], str]:
+    """A function giving `canonical_dumps(record)` for artifact records.
 
     The contract serialiser copies each record three times (its float check,
-    `asdict`, then `json`), and that was most of the write stage. This writes
-    the same text in one pass. Anything it does not recognise, a float
-    included, raises `_Unusual` so the contract serialiser still has the only
-    say on it.
+    `asdict`, then `json`), and that was most of the write stage. This fills
+    one prepared line per record type instead. Anything it does not recognise,
+    a float included, raises `_Unusual` so the contract serialiser still has
+    the only say on it.
+
+    Enum members and spans are shared by many records, so their text is kept.
+    It is found by identity, and `held` keeps those objects alive for as long
+    as the encoder is, so an identity cannot come to mean something else.
     """
-    kind = type(node)
-    if kind is str:
-        return _quoted(node)
-    if node is None:
-        return "null"
-    if kind is int:
-        return repr(node)
-    if kind is bool:
-        return "true" if node else "false"
-    if kind is tuple or kind is list:
-        return f"[{','.join([_encode(item) for item in node])}]"
-    names = _FIELD_NAMES.get(kind)
-    if names is None:
-        if isinstance(node, StrEnum):
-            return _quoted(node)
-        if kind is dict:
-            if any(type(key) is not str for key in node):
-                raise _Unusual
-            pairs = [f"{_quoted(key)}:{_encode(node[key])}" for key in sorted(node)]
-            return f"{{{','.join(pairs)}}}"
-        if kind is set or kind is frozenset:
-            return _encode(sorted(node))
+    plans: dict[type, tuple[str, Callable[[Any], tuple[Any, ...]]]] = {}
+    shared: dict[int, str] = {}
+    held: list[Any] = []
+    known = shared.get
+
+    def plan_for(kind: type) -> tuple[str, Callable[[Any], tuple[Any, ...]]]:
         if not hasattr(kind, "__dataclass_fields__"):
             raise _Unusual
-        names = _FIELD_NAMES[kind] = tuple(
-            (f"{_quoted(name)}:", name) for name in sorted(f.name for f in fields(kind))
-        )
-    return f"{{{','.join([label + _encode(getattr(node, name)) for label, name in names])}}}"
+        names = sorted(f.name for f in fields(kind))
+        line = ",".join([f"{_quoted(name)}:%s" for name in names])
+        if len(names) == 1:
+            return f"{{{line}}}", lambda one: (getattr(one, names[0]),)
+        return f"{{{line}}}", attrgetter(*names)
+
+    def encode(node: Any) -> str:
+        kind = type(node)
+        if kind is str:
+            return _quoted(node)
+        text = known(id(node))
+        if text is not None:
+            return text
+        if node is None:
+            return "null"
+        if kind is int:
+            return repr(node)
+        if kind is bool:
+            return "true" if node else "false"
+        if kind is tuple or kind is list:
+            return f"[{','.join([encode(item) for item in node])}]"
+        if isinstance(node, StrEnum):
+            text = _quoted(node)
+        elif kind is dict:
+            if any(type(key) is not str for key in node):
+                raise _Unusual
+            return f"{{{','.join([f'{_quoted(k)}:{encode(node[k])}' for k in sorted(node)])}}}"
+        elif kind is set or kind is frozenset:
+            return encode(sorted(node))
+        else:
+            plan = plans.get(kind)
+            if plan is None:
+                plan = plans[kind] = plan_for(kind)
+            line, read = plan
+            text = line % tuple([
+                _quoted(value) if type(value) is str else known(id(value)) or encode(value)
+                for value in read(node)
+            ])
+            if kind is not SourceSpan:
+                return text
+        shared[id(node)] = text
+        held.append(node)
+        return text
+
+    return encode
 
 
 class _JsonlPayload(Payload):
@@ -697,9 +714,10 @@ def _jsonl_unit(
     name, start, stop = arg
     sort_key = payload.sort_key
     out: list[tuple[Any, str]] = []
+    encode = _record_encoder()
     for record in payload.groups[name][start:stop]:
         try:
-            row = _encode(record)
+            row = encode(record)
         except _Unusual:
             row = canonical_dumps(record)
         key = getattr(record, sort_key, None)
@@ -732,7 +750,16 @@ def canonical_jsonl_many(
     """
     names = sorted(groups)
     total_records = sum(len(groups[name]) for name in names)
-    if total_records < JSONL_MIN_RECORDS_FOR_POOL:
+    if multiprocessing.get_start_method() != "fork":
+        # macOS and Windows: a worker starts empty, so every record would be
+        # copied to every worker first. Measured on 1.7 million records, that
+        # took 137s where writing them here takes about 10s.
+        workers = 1
+        report.skipped_reason = (
+            "worker processes do not share memory on this system, so sending "
+            "them the records costs more than writing them; ran in-process"
+        )
+    elif total_records < JSONL_MIN_RECORDS_FOR_POOL:
         workers = 1
         report.skipped_reason = (
             f"{total_records:,} record(s) is below the {JSONL_MIN_RECORDS_FOR_POOL:,} "
@@ -770,96 +797,3 @@ def canonical_jsonl_many(
         out[name] = "".join(f"{row}\n" for _, row in pairs)
         del pairs
     return out
-
-
-# ---------------------------------------------------------------------------
-# stage-level overlap -- two whole stages that do not read each other
-# ---------------------------------------------------------------------------
-
-
-class BackgroundUnit:
-    """One WHOLE stage, started now and collected later.
-
-    The other kind of parallelism in this pipeline, and the only kind that
-    helps a target which is a single module: two stages that read the same
-    inputs, and neither of which reads the other's output, can run at the same
-    time. Nothing inside either stage is split -- each runs exactly as it does
-    in one process, so its facts cannot differ -- and the consolidation stays
-    the caller's, in its own fixed order.
-
-    Falls back to running the work inline, and says so, whenever a pool cannot
-    start. A failed pool must never become a failed analysis.
-    """
-
-    __slots__ = ("_report", "_pool", "_future", "_fn", "_payload", "_arg", "_started_at")
-
-    def __init__(
-        self,
-        fn: Callable[[Any, Any], Any],
-        payload: Payload | None,
-        arg: Any,
-        workers: int,
-        report: StageReport,
-    ) -> None:
-        self._report = report
-        self._fn = fn
-        self._payload = payload
-        self._arg = arg
-        self._pool: ProcessPoolExecutor | None = None
-        self._future: Any = None
-        self._started_at = time.perf_counter()
-        report.requested = workers
-        report.unit_count = 1
-        report.started = 1
-        if workers <= 1:
-            report.overlapped_with = ""
-            report.skipped_reason = (
-                "in-process: one worker was asked for, so there is no second "
-                "process to overlap with"
-            )
-            return
-        try:
-            self._pool = ProcessPoolExecutor(
-                max_workers=1, initializer=_init_worker, initargs=(payload,)
-            )
-            self._future = self._pool.submit(_Task(fn), ("unit", arg))
-        except Exception as exc:  # pragma: no cover - platform dependent
-            self._pool = None
-            self._future = None
-            report.overlapped_with = ""
-            report.skipped_reason = (
-                f"pool unavailable ({type(exc).__name__}); ran inline"
-            )
-
-    def result(self) -> Any:
-        """Collect. Blocks until the stage has finished, which it usually has
-        already: it was started alongside a longer one."""
-        if self._future is None:
-            started = time.perf_counter()
-            global _OPENED
-            previous = _OPENED
-            _OPENED = None if self._payload is None else self._payload.open()
-            try:
-                unit = _Task(self._fn)(("unit", self._arg))
-            finally:
-                _OPENED = previous
-            self._record(unit, time.perf_counter() - started)
-            return unit.value
-        waited_from = time.perf_counter()
-        try:
-            unit = self._future.result()
-        finally:
-            if self._pool is not None:
-                self._pool.shutdown(wait=True)
-                self._pool = None
-        self._record(unit, time.perf_counter() - waited_from)
-        return unit.value
-
-    def _record(self, unit: UnitResult, waited: float) -> None:
-        self._report.wall_seconds = time.perf_counter() - self._started_at
-        self._report.serial_seconds = unit.seconds
-        # What the stage cost the RUN: only the part the caller had to wait
-        # for after it stopped having other work to do.
-        self._report.total_seconds = waited
-        self._report.unit_seconds[unit.key] = unit.seconds
-        _record_largest(self._report)

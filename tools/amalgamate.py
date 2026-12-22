@@ -65,6 +65,7 @@ ORDER = [
     # The run's shared ASTs. After `ingest/hashing.py`, whose `sha256_text` it
     # keys on, and before the three stages that share a tree through it.
     "parsecache.py",
+    "treewalk.py",
     "resolve.py", "cascade.py", "lineage.py", "findings.py", "diff.py",
     "dependencies.py", "ledger.py", "workspace.py", "docrecords.py",
     "enrichment.py",

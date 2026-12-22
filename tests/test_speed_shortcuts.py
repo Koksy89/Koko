@@ -23,9 +23,10 @@ from cascade_map.contracts.interfaces import (
     SourceSpan,
     canonical_dumps,
 )
+from cascade_map.dependencies import Dependencies
 from cascade_map.ingest.inventory import Ingestor
 from cascade_map.lineage import LineageTracer, _edge_hash, _Env, _ModuleWalker
-from cascade_map.parallel import _encode, _Unusual
+from cascade_map.parallel import _record_encoder, _Unusual
 from cascade_map.resolve import Resolver
 
 NESTED = """
@@ -139,13 +140,49 @@ def test_containers_reaching_matches_a_search_from_each_start() -> None:
 
 
 def test_record_writer_matches_the_contract_serialiser() -> None:
-    provenance = Provenance(method=Method.DATAFLOW, confidence=Confidence.RESOLVED,
-                            span=SourceSpan(path='a"é', line=1), note="\t")
-    for value in (provenance, {"b": [1, None, True], "a": (Method.DATAFLOW, {"z", "y"})}, "x", -3):
-        assert _encode(value) == canonical_dumps(value)
+    span = SourceSpan(path='a"é%s', line=1)
+    note = Provenance(method=Method.DATAFLOW, confidence=Confidence.RESOLVED, span=span, note="\t%d")
+    bare = Provenance(method=Method.DATAFLOW, confidence=Confidence.RESOLVED)
+    encode = _record_encoder()
+    values = [note, {"b": [1, None, True], "a": (Method.DATAFLOW, {"z", "y"}), "s": span}, "x", -3]
+    for value in [*values, bare, *values]:  # twice: the second answer is a remembered one
+        assert encode(value) == canonical_dumps(value)
+    for number in range(5000):  # short-lived spans, so freed addresses would be reused
+        fresh = SourceSpan(path=f"p{number}", line=number)
+        assert encode(fresh) == canonical_dumps(fresh)
+        del fresh
     for refused in (1.5, {"a": [0.1]}, {1: 2}, object()):
         with pytest.raises(_Unusual):
-            _encode(refused)
+            encode(refused)
+
+
+def test_records_are_not_copied_to_workers_that_cannot_share_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cascade_map import parallel
+
+    records = [SourceSpan(path=f"p{i}", line=i) for i in range(20_001)]
+    for method, started in (("spawn", 1), ("fork", 2)):
+        monkeypatch.setattr(parallel.multiprocessing, "get_start_method", lambda m=method: m)
+        report = parallel.StageReport(stage="write")
+        text = parallel.canonical_jsonl_many({"a": records}, 2, report, sort_key="path")["a"]
+        assert report.started == started
+        assert text.count("\n") == len(records)
+
+
+def test_line_owner_is_the_innermost_container() -> None:
+    rng = random.Random(3)
+    card = Dependencies(".")
+    for _ in range(200):
+        spans = []
+        for number in range(rng.randrange(1, 12)):
+            start = rng.randrange(1, 40)
+            spans.append((start, start + rng.randrange(12), f"e{number}"))
+        owners = card._line_owners(spans)
+        for line in range(60):
+            inside = [s for s in spans if s[0] <= line <= s[1]]
+            expected = max(inside, key=lambda s: (s[0], -s[1], s[2]))[2] if inside else ""
+            assert (owners[line] if line < len(owners) else "") == expected
 
 
 def test_the_collector_is_restored_even_after_an_error() -> None:

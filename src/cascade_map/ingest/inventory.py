@@ -11,7 +11,9 @@ import ast
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from cascade_map.contracts.interfaces import (
     Confidence,
@@ -49,7 +51,9 @@ class _Step:
     content_hash: str = ""
 
 
-def _run_unit(payload: tuple) -> tuple[list[Element], list[Unresolved]]:
+def _run_unit(
+    payload: tuple, parse: Callable[[str, str], ast.Module] | None = None
+) -> tuple[list[Element], list[Unresolved]]:
     """The whole of one file's work, and the only thing a worker ever runs.
 
     Module level and pure: a `ProcessPoolExecutor` pickles what it is given,
@@ -59,7 +63,7 @@ def _run_unit(payload: tuple) -> tuple[list[Element], list[Unresolved]]:
     tag = payload[0]
     if tag == "python":
         _, module, relkey, raw, local_top_names = payload
-        return Ingestor._parse_python(module, relkey, raw, local_top_names)
+        return Ingestor._parse_python(module, relkey, raw, local_top_names, parse)
     _, kind, relkey, raw = payload
     return parse_data_file(kind, relkey, raw)
 
@@ -99,8 +103,14 @@ class Ingestor:
     contract's `IngestionCard` protocol exactly."""
 
     def __init__(
-        self, cache_dir: str | Path | None = None, workers: int | None = None
+        self, cache_dir: str | Path | None = None, workers: int | None = None,
+        parse: Callable[[str, str], ast.Module] | None = None,
     ) -> None:
+        #: The run's shared `ParseCache.parse`. Used when one changed file is
+        #: all there is to parse, so the later stages find its tree waiting.
+        #: Several files may be parsed in other processes, and a tree is not
+        #: worth sending back from one.
+        self._parse = parse
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
         #: `None` = auto (see `parallel.resolve_workers`); 0 or 1 = in-process.
         self.workers = resolve_workers(workers)
@@ -225,8 +235,11 @@ class Ingestor:
 
         # ---- pass 2: do the work, in-process or across the pool. ---------
         self.worker_report = WorkerReport()
+        unit: Callable[[Any], Any] = _run_unit
+        if self._parse is not None and len(jobs) == 1:
+            unit = partial(_run_unit, parse=self._parse)
         results = run_units(
-            _run_unit, jobs, self.workers, self.worker_report, on_unit=on_unit
+            unit, jobs, self.workers, self.worker_report, on_unit=on_unit
         )
 
         # ---- pass 3: assemble, serially, in walk order. ------------------
@@ -277,7 +290,8 @@ class Ingestor:
 
     @staticmethod
     def _parse_python(
-        module: str, relkey: str, raw: bytes, local_top_names: frozenset[str]
+        module: str, relkey: str, raw: bytes, local_top_names: frozenset[str],
+        parse: Callable[[str, str], ast.Module] | None = None,
     ) -> tuple[list[Element], list[Unresolved]]:
         try:
             source = raw.decode("utf-8")
@@ -293,7 +307,7 @@ class Ingestor:
                 )
             ]
         try:
-            tree = ast.parse(source, filename=relkey)
+            tree = parse(relkey, source) if parse else ast.parse(source, filename=relkey)
         except SyntaxError as exc:
             return [], [
                 Unresolved(

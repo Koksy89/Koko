@@ -24,6 +24,7 @@ from cascade_map.contracts.interfaces import (
     make_id,
 )
 
+from cascade_map.treewalk import walk_tree
 from .constants import BLOB_THRESHOLD_BYTES, DOCSTRING_INLINE_CAP, LITERAL_VALUE_CAP_BYTES
 from .hashing import sha256_hex, sha256_text
 
@@ -767,7 +768,7 @@ def _handle_import_from(stmt: ast.ImportFrom, scope: _Scope, ctx: _Ctx, local_to
 
 
 def _emit_blobs(ctx: _Ctx, tree: ast.Module) -> None:
-    candidates = [node for node in ast.walk(tree) if _is_big_constant(node)]
+    candidates = [node for node in walk_tree(tree) if _is_big_constant(node)]
     candidates.sort(key=lambda n: (n.lineno, n.col_offset))
     for node in candidates:
         ctx.blob_count += 1

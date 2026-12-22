@@ -28,7 +28,6 @@ import json
 import platform
 import sys
 import time
-from dataclasses import dataclass
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
@@ -53,8 +52,6 @@ from cascade_map.ingest import inventory
 from cascade_map.ingest.inventory import Ingestor
 from cascade_map.ingest.parallel import render_worker_report
 from cascade_map.parallel import (
-    BackgroundUnit,
-    Payload,
     PipelineReport,
     StageReport,
     canonical_jsonl_many,
@@ -485,93 +482,6 @@ def build_index(graph_dir: Path, target_root: Path) -> Any:
 # ---------------------------------------------------------------------------
 
 
-# ---------------------------------------------------------------------------
-# card 17 as an overlapped whole stage
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _DependencyResults:
-    """Everything card 17 answers, collected in one value.
-
-    A bundle rather than the `Dependencies` object itself: the object is built
-    inside the worker and only its ANSWERS travel, so nothing here depends on
-    a stage's internal state surviving a process boundary.
-    """
-
-    requirements: tuple[Any, ...]
-    installed: tuple[Any, ...]
-    usage: tuple[Any, ...]
-    interpreter_requirements: tuple[Any, ...]
-    findings: tuple[Any, ...]
-    unresolved: tuple[Any, ...]
-    summary: dict[str, Any]
-    doc_dependencies: dict[str, dict[str, Any]]
-
-
-class _DependenciesPayload(Payload):
-    """Card 17's whole input, sent ONCE to the one worker that runs it.
-
-    Under the `fork` start method the child inherits it and nothing is pickled
-    at all; under `spawn` it crosses once, which for one unit of work is also
-    once in total.
-    """
-
-    __slots__ = (
-        "root", "environment_root", "elements", "edges", "reachability",
-        "max_source_bytes",
-    )
-
-    def __init__(
-        self,
-        *,
-        root: str,
-        environment_root: str | None,
-        elements: tuple[Any, ...],
-        edges: tuple[Any, ...],
-        reachability: tuple[Any, ...],
-        max_source_bytes: int,
-    ) -> None:
-        self.root = root
-        self.environment_root = environment_root
-        self.elements = elements
-        self.edges = edges
-        self.reachability = reachability
-        self.max_source_bytes = max_source_bytes
-
-    def open(self) -> "_DependenciesPayload":
-        return self
-
-
-def _dependencies_unit(payload: "_DependenciesPayload", _arg: Any) -> _DependencyResults:
-    """The WHOLE of card 17, run exactly as it runs in one process.
-
-    Nothing inside the stage is split. It reads the target as text and never
-    imports, executes or unpickles any of it -- constraint 1 holds in a worker
-    exactly as it holds here.
-    """
-    dependencies = Dependencies(
-        Path(payload.root),
-        environment_root=(
-            None if payload.environment_root is None else Path(payload.environment_root)
-        ),
-        elements=payload.elements,
-        edges=payload.edges,
-        reachability=payload.reachability,
-        max_source_bytes=payload.max_source_bytes,
-    )
-    return _DependencyResults(
-        requirements=tuple(dependencies.requirements()),
-        installed=tuple(dependencies.installed()),
-        usage=tuple(dependencies.usage()),
-        interpreter_requirements=tuple(dependencies.interpreter_requirements()),
-        findings=tuple(dependencies.findings()),
-        unresolved=tuple(dependencies.unresolved()),
-        summary=dependencies.summary(),
-        doc_dependencies=dependencies.doc_dependencies(),
-    )
-
-
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
@@ -675,17 +585,12 @@ def analyze(
     # bytes, and on the owner's 14.8 MB single-module engine one of those is
     # 20.8s and 895,811 nodes.
     #
-    # NOT given to inventory and NOT given to dependencies, and neither is an
-    # oversight. Inventory is the first stage, so it can only ever seed the
-    # cache, never hit it -- and its file units run in a POOL as soon as a
-    # target has more than one file, where a fork would copy every held tree
-    # into every worker. Dependencies travels to its own process inside a
-    # pickled payload; a ParseCache holding live trees must never enter one
-    # (the same trap `cascade._PreOpened` documents). Both parse for
-    # themselves, exactly as they did.
+    # Inventory leaves its tree here when one file is all there is to parse.
+    # With several, they may be parsed in a pool, and a tree must never cross
+    # a process boundary (the trap `cascade._PreOpened` documents).
     parse_cache = ParseCache(parse_cache_bytes)
 
-    ingestor = Ingestor(cache_dir=cache_dir, workers=workers)
+    ingestor = Ingestor(cache_dir=cache_dir, workers=workers, parse=parse_cache.parse)
     elements, unresolved = ingestor.inventory(str(root), on_unit=bar.sub)
     summary["elements"] = len(elements)
     _stage("inventory")
@@ -754,33 +659,6 @@ def analyze(
     # whole, because a half-slice answering "what produces this feature" is a
     # wrong answer wearing the shape of a right one. `lineage.jsonl` is always
     # written in full, so any root not precomputed is still answerable.
-    # Card 17 STARTS HERE, in a second process, and is collected after card 4.
-    #
-    # This is the one kind of parallelism that helps a target which is a
-    # single module. Dependencies reads elements, edges and reachability --
-    # all of which exist by now -- and reads nothing card 4 produces; card 4
-    # reads nothing of card 17's. Two whole stages, neither split, running at
-    # the same time, consolidated in the same fixed order as before, so the
-    # bytes cannot move. On the owner's engine card 17 is 37.4s that card 4's
-    # 238.6s completely hides.
-    dependencies_report = pipeline.add(
-        StageReport(stage="dependencies", overlapped_with="lineage")
-    )
-    dependencies_job = BackgroundUnit(
-        _dependencies_unit,
-        _DependenciesPayload(
-            root=str(root),
-            environment_root=None if env_root is None else str(env_root),
-            elements=tuple(elements),
-            edges=tuple(edges),
-            reachability=tuple(reachability),
-            max_source_bytes=max_source_bytes,
-        ),
-        None,
-        worker_count,
-        dependencies_report,
-    )
-
     lineage_started = time.time()
     tracer = LineageTracer(root, sink_ids=tuple(sink_ids), parse_cache=parse_cache)
     lineage_edges, barriers = tracer.trace_values(elements, edges)
@@ -831,22 +709,39 @@ def analyze(
     )
     _stage("lineage")
 
-    # Card 17 — collected. Declared, installed and used are gathered
-    # separately and joined; with no --env the installed half is absent and
-    # every artifact and the summary say so.
-    #
-    # Consolidated HERE, at the point the serial pipeline always consolidated
-    # it, and in the same order: `unresolved` is extended after card 4 and
-    # before card 5, exactly as before, so the artifact's contents and their
-    # order are untouched by the stage having run early.
-    deps = dependencies_job.result()
-    package_requirements = deps.requirements
-    installed_packages = deps.installed
-    package_usage = deps.usage
-    interpreter_requirements = deps.interpreter_requirements
-    dependency_findings = deps.findings
-    unresolved = list(unresolved) + list(deps.unresolved)
-    summary["dependencies"] = deps.summary
+    # Card 17 — declared, installed and used packages are gathered separately
+    # and joined; with no --env the installed half is absent and every artifact
+    # and the summary say so. It reads the tree the other stages share, which
+    # is what made a process of its own (and a second parse) not worth having.
+    dependencies_started = time.time()
+    dependencies = Dependencies(
+        root,
+        environment_root=env_root,
+        elements=elements,
+        edges=edges,
+        reachability=reachability,
+        max_source_bytes=max_source_bytes,
+        parse_cache=parse_cache,
+    )
+    package_requirements = tuple(dependencies.requirements())
+    installed_packages = tuple(dependencies.installed())
+    package_usage = tuple(dependencies.usage())
+    interpreter_requirements = tuple(dependencies.interpreter_requirements())
+    dependency_findings = tuple(dependencies.findings())
+    unresolved = list(unresolved) + list(dependencies.unresolved())
+    summary["dependencies"] = dependencies.summary()
+    pipeline.add(
+        StageReport(
+            stage="dependencies",
+            requested=worker_count,
+            unit_count=1,
+            total_seconds=time.time() - dependencies_started,
+            not_parallelised_reason=(
+                "one pass over the tree the other stages already share; a "
+                "process of its own would have to parse it again"
+            ),
+        )
+    )
     _stage("dependencies")
 
     # Card 5 — findings.
@@ -1000,7 +895,7 @@ def analyze(
         slices=slices,
         findings=findings,
         decision_sink_ids=tuple(sink_ids),
-        dependencies=deps.doc_dependencies,
+        dependencies=dependencies.doc_dependencies(),
     )
     records_report = pipeline.add(StageReport(stage="records"))
     records = builder.records(

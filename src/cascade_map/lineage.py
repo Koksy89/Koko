@@ -108,6 +108,7 @@ from .contracts.interfaces import (
     param_id,
 )
 from .parsecache import ParseCache
+from .treewalk import child_nodes, walk_tree
 
 __all__ = [
     "LineageTracer",
@@ -594,7 +595,7 @@ class _PrePass:
             node, (ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)
         ):
             return
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, ast.expr):
                 self.expr(child, ctx)
             elif isinstance(child, ast.stmt):
@@ -611,7 +612,7 @@ class _PrePass:
             if pattern.name:
                 self.bind(ctx, pattern.name, pattern, "variable")
             return
-        for child in ast.iter_child_nodes(pattern):
+        for child in child_nodes(pattern):
             if isinstance(child, ast.pattern):
                 self._pattern(child, ctx)
             elif isinstance(child, ast.expr):
@@ -677,7 +678,7 @@ class _PrePass:
             else:
                 self.expr(node.elt, child)  # type: ignore[attr-defined]
             return
-        for child_node in ast.iter_child_nodes(node):
+        for child_node in child_nodes(node):
             if isinstance(child_node, ast.expr):
                 self.expr(child_node, ctx)
             elif isinstance(child_node, ast.keyword):
@@ -778,7 +779,7 @@ class LineageTracer:
             _ModuleWalker(self, self._modules[module]).run()
         self._emit_mutation_through_parameters()
         self._link_config_keys()
-        self._freeze()
+        self._sort_edges()
         self._link_container_keys()
         self._freeze()
         return self.lineage_edges, self.barriers
@@ -792,10 +793,14 @@ class LineageTracer:
         """
         return len(self._modules)
 
+    def _sort_edges(self) -> None:
+        """`lineage_edges` in ID order. IDs are the keys here, so unique."""
+        if len(self.lineage_edges) != len(self._edges):
+            edges = self._edges
+            self.lineage_edges = tuple([edges[edge_id] for edge_id in sorted(edges)])
+
     def _freeze(self) -> None:
-        self.lineage_edges = tuple(
-            sorted(self._edges.values(), key=lambda e: (e.id, e.source_id, e.target_id))
-        )
+        self._sort_edges()
         self.barriers = tuple(sorted(self._barriers.values(), key=lambda b: b.id))
         self._build_adjacency()
 
@@ -1216,13 +1221,13 @@ class LineageTracer:
             return ""
         # A loop body is walked more than once, so most asks repeat an edge.
         key = (
-            kind.value, source_id, target_id, span.path, span.line, span.col,
-            method.value, confidence.value, note,
+            kind._value_, source_id, target_id, span.path, span.line, span.col,
+            method._value_, confidence._value_, note,
         )
         known = self._edge_ids.get(key)
         if known is not None:
             return known
-        edge_id = self._edge_ids[key] = f"@lin:{kind.value}:{_edge_hash(*key)}"
+        edge_id = self._edge_ids[key] = f"@lin:{kind._value_}:{_edge_hash(*key)}"
         if edge_id not in self._edges:
             self._edges[edge_id] = LineageEdge(
                 id=edge_id,
@@ -1761,7 +1766,7 @@ class _ModuleWalker:
                     self.env.forget(target.id)
             return
         if isinstance(node, (ast.Raise, ast.Assert)):
-            for child in ast.iter_child_nodes(node):
+            for child in child_nodes(node):
                 if isinstance(child, ast.expr):
                     self._emit_reads(self.sources(child), "guard")
             return
@@ -1783,7 +1788,7 @@ class _ModuleWalker:
             node, (ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)
         ):
             return
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, ast.stmt):
                 self.stmt(child)
             elif isinstance(child, ast.expr):
@@ -1845,7 +1850,7 @@ class _ModuleWalker:
                 self.bind_env(target_id)
                 for src in _retag(srcs, Confidence.PROBABLE, "match capture"):
                     self.emit(LineageKind.ASSIGNS, src, target_id)
-        for child in ast.iter_child_nodes(pattern):
+        for child in child_nodes(pattern):
             if isinstance(child, ast.pattern):
                 self._bind_pattern(child, srcs)
 
@@ -2345,7 +2350,7 @@ class _ModuleWalker:
                 self.sources(node.lower), self.sources(node.upper), self.sources(node.step)
             )
         collected: list[tuple[_Src, ...]] = []
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, ast.expr):
                 collected.append(self.sources(child))
         return _merge_srcs(*collected)
@@ -3121,7 +3126,7 @@ def _barrier_reason(name: str) -> str:
 
 def _is_literal_expr(node: ast.expr) -> bool:
     """True when the expression is built only from constants."""
-    for child in ast.walk(node):
+    for child in walk_tree(node):
         if isinstance(child, (ast.Name, ast.Call, ast.Attribute, ast.Subscript)):
             return False
     return True

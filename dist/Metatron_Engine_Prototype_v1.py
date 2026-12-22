@@ -40,8 +40,10 @@ from dataclasses import dataclass, field, replace
 from dataclasses import dataclass, replace
 from dataclasses import replace
 from enum import StrEnum
+from functools import partial
 from html import escape
 from json.encoder import encode_basestring_ascii as _quoted
+from operator import attrgetter
 from pathlib import Path
 from pathlib import Path, PurePosixPath
 from types import CodeType, FrameType
@@ -85,6 +87,7 @@ import importlib
 import io
 import json
 import linecache
+import multiprocessing
 import os
 import platform
 import posixpath
@@ -2578,7 +2581,6 @@ __all__ = [
     "GAIN_FLOOR",
     "MAX_WORKERS",
     "Payload",
-    "BackgroundUnit",
     "PipelineReport",
     "StageReport",
     "UnitResult",
@@ -2679,11 +2681,6 @@ class StageReport:
     #: a stage silently left serial reads as a stage that had nothing to gain.
     not_parallelised_reason: str = ""
 
-    #: The stage this one ran alongside. Set when a WHOLE stage was started in
-    #: a second process because it reads none of the other's output -- the one
-    #: kind of parallelism that still helps a target which is a single module.
-    overlapped_with: str = ""
-
     largest_unit_key: str = ""
     largest_unit_seconds: float = 0.0
     skipped_reason: str = ""
@@ -2775,12 +2772,6 @@ def render_stage_line(report: StageReport) -> str:
     """
     name = f"  {report.stage:<13}"
     total = report.total_seconds or report.wall_seconds
-    if report.overlapped_with and report.started > 0 and not report.skipped_reason:
-        return (
-            f"{name}{'overlapped':<24}"
-            f"({report.serial_seconds:.1f}s of work, {total:.1f}s of it waited "
-            f"for; ran alongside {report.overlapped_with})"
-        )
     if report.sequential_by_nature:
         return f"{name}{'sequential by nature':<24}({total:.1f}s)"
     if report.not_parallelised_reason:
@@ -2833,8 +2824,6 @@ class PipelineReport:
     @staticmethod
     def _spread(stage: StageReport) -> bool:
         """Whether a worker count can touch this stage at all."""
-        if stage.overlapped_with and not stage.skipped_reason:
-            return True
         return not stage.sequential_by_nature and not stage.not_parallelised_reason
 
     @property
@@ -2881,7 +2870,6 @@ def render_pipeline_report(report: PipelineReport) -> str:
         for s in report.stages
         if not s.sequential_by_nature
         and not s.not_parallelised_reason
-        and not s.overlapped_with
         and s.started > 1
         and not s.helped
     ]
@@ -2925,6 +2913,9 @@ _OPENED: Any = None
 
 def _init_worker(payload: Payload | None) -> None:
     global _OPENED
+    # A worker lives for one stage and keeps nearly all it makes until the end,
+    # so the cycle collector would only re-read it all. See `cli._without_gc`.
+    gc.disable()
     _OPENED = None if payload is None else payload.open()
 
 
@@ -3130,49 +3121,75 @@ JSONL_MIN_RECORDS_FOR_POOL = 20_000
 
 
 class _Unusual(Exception):
-    """A value `_encode` does not handle; `canonical_dumps` decides it."""
+    """A value `_record_encoder` does not handle; `canonical_dumps` decides it."""
 
 
-_FIELD_NAMES: dict[type, tuple[tuple[str, str], ...]] = {}
-
-
-def _encode(node: Any) -> str:
-    """`canonical_dumps(node)`, for the types artifact records are made of.
+def _record_encoder() -> Callable[[Any], str]:
+    """A function giving `canonical_dumps(record)` for artifact records.
 
     The contract serialiser copies each record three times (its float check,
-    `asdict`, then `json`), and that was most of the write stage. This writes
-    the same text in one pass. Anything it does not recognise, a float
-    included, raises `_Unusual` so the contract serialiser still has the only
-    say on it.
+    `asdict`, then `json`), and that was most of the write stage. This fills
+    one prepared line per record type instead. Anything it does not recognise,
+    a float included, raises `_Unusual` so the contract serialiser still has
+    the only say on it.
+
+    Enum members and spans are shared by many records, so their text is kept.
+    It is found by identity, and `held` keeps those objects alive for as long
+    as the encoder is, so an identity cannot come to mean something else.
     """
-    kind = type(node)
-    if kind is str:
-        return _quoted(node)
-    if node is None:
-        return "null"
-    if kind is int:
-        return repr(node)
-    if kind is bool:
-        return "true" if node else "false"
-    if kind is tuple or kind is list:
-        return f"[{','.join([_encode(item) for item in node])}]"
-    names = _FIELD_NAMES.get(kind)
-    if names is None:
-        if isinstance(node, StrEnum):
-            return _quoted(node)
-        if kind is dict:
-            if any(type(key) is not str for key in node):
-                raise _Unusual
-            pairs = [f"{_quoted(key)}:{_encode(node[key])}" for key in sorted(node)]
-            return f"{{{','.join(pairs)}}}"
-        if kind is set or kind is frozenset:
-            return _encode(sorted(node))
+    plans: dict[type, tuple[str, Callable[[Any], tuple[Any, ...]]]] = {}
+    shared: dict[int, str] = {}
+    held: list[Any] = []
+    known = shared.get
+
+    def plan_for(kind: type) -> tuple[str, Callable[[Any], tuple[Any, ...]]]:
         if not hasattr(kind, "__dataclass_fields__"):
             raise _Unusual
-        names = _FIELD_NAMES[kind] = tuple(
-            (f"{_quoted(name)}:", name) for name in sorted(f.name for f in fields(kind))
-        )
-    return f"{{{','.join([label + _encode(getattr(node, name)) for label, name in names])}}}"
+        names = sorted(f.name for f in fields(kind))
+        line = ",".join([f"{_quoted(name)}:%s" for name in names])
+        if len(names) == 1:
+            return f"{{{line}}}", lambda one: (getattr(one, names[0]),)
+        return f"{{{line}}}", attrgetter(*names)
+
+    def encode(node: Any) -> str:
+        kind = type(node)
+        if kind is str:
+            return _quoted(node)
+        text = known(id(node))
+        if text is not None:
+            return text
+        if node is None:
+            return "null"
+        if kind is int:
+            return repr(node)
+        if kind is bool:
+            return "true" if node else "false"
+        if kind is tuple or kind is list:
+            return f"[{','.join([encode(item) for item in node])}]"
+        if isinstance(node, StrEnum):
+            text = _quoted(node)
+        elif kind is dict:
+            if any(type(key) is not str for key in node):
+                raise _Unusual
+            return f"{{{','.join([f'{_quoted(k)}:{encode(node[k])}' for k in sorted(node)])}}}"
+        elif kind is set or kind is frozenset:
+            return encode(sorted(node))
+        else:
+            plan = plans.get(kind)
+            if plan is None:
+                plan = plans[kind] = plan_for(kind)
+            line, read = plan
+            text = line % tuple([
+                _quoted(value) if type(value) is str else known(id(value)) or encode(value)
+                for value in read(node)
+            ])
+            if kind is not SourceSpan:
+                return text
+        shared[id(node)] = text
+        held.append(node)
+        return text
+
+    return encode
 
 
 class _JsonlPayload(Payload):
@@ -3207,9 +3224,10 @@ def _jsonl_unit(
     name, start, stop = arg
     sort_key = payload.sort_key
     out: list[tuple[Any, str]] = []
+    encode = _record_encoder()
     for record in payload.groups[name][start:stop]:
         try:
-            row = _encode(record)
+            row = encode(record)
         except _Unusual:
             row = canonical_dumps(record)
         key = getattr(record, sort_key, None)
@@ -3242,7 +3260,16 @@ def canonical_jsonl_many(
     """
     names = sorted(groups)
     total_records = sum(len(groups[name]) for name in names)
-    if total_records < JSONL_MIN_RECORDS_FOR_POOL:
+    if multiprocessing.get_start_method() != "fork":
+        # macOS and Windows: a worker starts empty, so every record would be
+        # copied to every worker first. Measured on 1.7 million records, that
+        # took 137s where writing them here takes about 10s.
+        workers = 1
+        report.skipped_reason = (
+            "worker processes do not share memory on this system, so sending "
+            "them the records costs more than writing them; ran in-process"
+        )
+    elif total_records < JSONL_MIN_RECORDS_FOR_POOL:
         workers = 1
         report.skipped_reason = (
             f"{total_records:,} record(s) is below the {JSONL_MIN_RECORDS_FOR_POOL:,} "
@@ -3280,99 +3307,6 @@ def canonical_jsonl_many(
         out[name] = "".join(f"{row}\n" for _, row in pairs)
         del pairs
     return out
-
-
-# ---------------------------------------------------------------------------
-# stage-level overlap -- two whole stages that do not read each other
-# ---------------------------------------------------------------------------
-
-
-class BackgroundUnit:
-    """One WHOLE stage, started now and collected later.
-
-    The other kind of parallelism in this pipeline, and the only kind that
-    helps a target which is a single module: two stages that read the same
-    inputs, and neither of which reads the other's output, can run at the same
-    time. Nothing inside either stage is split -- each runs exactly as it does
-    in one process, so its facts cannot differ -- and the consolidation stays
-    the caller's, in its own fixed order.
-
-    Falls back to running the work inline, and says so, whenever a pool cannot
-    start. A failed pool must never become a failed analysis.
-    """
-
-    __slots__ = ("_report", "_pool", "_future", "_fn", "_payload", "_arg", "_started_at")
-
-    def __init__(
-        self,
-        fn: Callable[[Any, Any], Any],
-        payload: Payload | None,
-        arg: Any,
-        workers: int,
-        report: StageReport,
-    ) -> None:
-        self._report = report
-        self._fn = fn
-        self._payload = payload
-        self._arg = arg
-        self._pool: ProcessPoolExecutor | None = None
-        self._future: Any = None
-        self._started_at = time.perf_counter()
-        report.requested = workers
-        report.unit_count = 1
-        report.started = 1
-        if workers <= 1:
-            report.overlapped_with = ""
-            report.skipped_reason = (
-                "in-process: one worker was asked for, so there is no second "
-                "process to overlap with"
-            )
-            return
-        try:
-            self._pool = ProcessPoolExecutor(
-                max_workers=1, initializer=_init_worker, initargs=(payload,)
-            )
-            self._future = self._pool.submit(_Task(fn), ("unit", arg))
-        except Exception as exc:  # pragma: no cover - platform dependent
-            self._pool = None
-            self._future = None
-            report.overlapped_with = ""
-            report.skipped_reason = (
-                f"pool unavailable ({type(exc).__name__}); ran inline"
-            )
-
-    def result(self) -> Any:
-        """Collect. Blocks until the stage has finished, which it usually has
-        already: it was started alongside a longer one."""
-        if self._future is None:
-            started = time.perf_counter()
-            global _OPENED
-            previous = _OPENED
-            _OPENED = None if self._payload is None else self._payload.open()
-            try:
-                unit = _Task(self._fn)(("unit", self._arg))
-            finally:
-                _OPENED = previous
-            self._record(unit, time.perf_counter() - started)
-            return unit.value
-        waited_from = time.perf_counter()
-        try:
-            unit = self._future.result()
-        finally:
-            if self._pool is not None:
-                self._pool.shutdown(wait=True)
-                self._pool = None
-        self._record(unit, time.perf_counter() - waited_from)
-        return unit.value
-
-    def _record(self, unit: UnitResult, waited: float) -> None:
-        self._report.wall_seconds = time.perf_counter() - self._started_at
-        self._report.serial_seconds = unit.seconds
-        # What the stage cost the RUN: only the part the caller had to wait
-        # for after it stopped having other work to do.
-        self._report.total_seconds = waited
-        self._report.unit_seconds[unit.key] = unit.seconds
-        _record_largest(self._report)
 
 
 # ==========================================================================
@@ -4312,7 +4246,7 @@ def _handle_import_from(stmt: ast.ImportFrom, scope: _python_module__Scope, ctx:
 
 
 def _emit_blobs(ctx: _Ctx, tree: ast.Module) -> None:
-    candidates = [node for node in ast.walk(tree) if _is_big_constant(node)]
+    candidates = [node for node in walk_tree(tree) if _is_big_constant(node)]
     candidates.sort(key=lambda n: (n.lineno, n.col_offset))
     for node in candidates:
         ctx.blob_count += 1
@@ -4885,7 +4819,9 @@ class _Step:
     content_hash: str = ""
 
 
-def _run_unit(payload: tuple) -> tuple[list[Element], list[Unresolved]]:
+def _run_unit(
+    payload: tuple, parse: Callable[[str, str], ast.Module] | None = None
+) -> tuple[list[Element], list[Unresolved]]:
     """The whole of one file's work, and the only thing a worker ever runs.
 
     Module level and pure: a `ProcessPoolExecutor` pickles what it is given,
@@ -4895,7 +4831,7 @@ def _run_unit(payload: tuple) -> tuple[list[Element], list[Unresolved]]:
     tag = payload[0]
     if tag == "python":
         _, module, relkey, raw, local_top_names = payload
-        return Ingestor._parse_python(module, relkey, raw, local_top_names)
+        return Ingestor._parse_python(module, relkey, raw, local_top_names, parse)
     _, kind, relkey, raw = payload
     return parse_data_file(kind, relkey, raw)
 
@@ -4935,8 +4871,14 @@ class Ingestor:
     contract's `IngestionCard` protocol exactly."""
 
     def __init__(
-        self, cache_dir: str | Path | None = None, workers: int | None = None
+        self, cache_dir: str | Path | None = None, workers: int | None = None,
+        parse: Callable[[str, str], ast.Module] | None = None,
     ) -> None:
+        #: The run's shared `ParseCache.parse`. Used when one changed file is
+        #: all there is to parse, so the later stages find its tree waiting.
+        #: Several files may be parsed in other processes, and a tree is not
+        #: worth sending back from one.
+        self._parse = parse
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
         #: `None` = auto (see `parallel.resolve_workers`); 0 or 1 = in-process.
         self.workers = resolve_workers(workers)
@@ -5061,8 +5003,11 @@ class Ingestor:
 
         # ---- pass 2: do the work, in-process or across the pool. ---------
         self.worker_report = WorkerReport()
+        unit: Callable[[Any], Any] = _run_unit
+        if self._parse is not None and len(jobs) == 1:
+            unit = partial(_run_unit, parse=self._parse)
         results = run_units(
-            _run_unit, jobs, self.workers, self.worker_report, on_unit=on_unit
+            unit, jobs, self.workers, self.worker_report, on_unit=on_unit
         )
 
         # ---- pass 3: assemble, serially, in walk order. ------------------
@@ -5113,7 +5058,8 @@ class Ingestor:
 
     @staticmethod
     def _parse_python(
-        module: str, relkey: str, raw: bytes, local_top_names: frozenset[str]
+        module: str, relkey: str, raw: bytes, local_top_names: frozenset[str],
+        parse: Callable[[str, str], ast.Module] | None = None,
     ) -> tuple[list[Element], list[Unresolved]]:
         try:
             source = raw.decode("utf-8")
@@ -5129,7 +5075,7 @@ class Ingestor:
                 )
             ]
         try:
-            tree = ast.parse(source, filename=relkey)
+            tree = parse(relkey, source) if parse else ast.parse(source, filename=relkey)
         except SyntaxError as exc:
             return [], [
                 Unresolved(
@@ -5256,9 +5202,8 @@ WHY IN-PROCESS ONLY
     with 75 MB returned per unit, which is why ``_CFG_POOL_ENABLED`` is False.
     The same trap is documented on :class:`~.cascade._PreOpened`. So a
     :class:`ParseCache` is never sent to a pool: a worker would get a *copy*
-    that diverges silently. Stages that genuinely run elsewhere (inventory's
-    file workers, and the dependencies stage when it is overlapped into a
-    second process) keep parsing for themselves, and that is correct.
+    that diverges silently. Inventory's file workers, which genuinely run
+    elsewhere, keep parsing for themselves, and that is correct.
 
 WHY IT IS BOUNDED
     The measured cost of holding one tree for that 14.6 MB module is 0.62 GB
@@ -5555,6 +5500,92 @@ class ParseCache:
         is still true after the memory is handed back."""
         self._entries.clear()
         self.stats.bytes_held = 0
+
+
+# ==========================================================================
+# treewalk.py
+# ==========================================================================
+
+"""Walk a parsed tree in the same order as ``ast``, several times faster.
+
+``ast.iter_child_nodes`` and ``ast.walk`` were the largest single cost of the
+static stages. They run two generators per node and visit the bare markers
+(``Load``, ``Store``, ``Add``, ``Eq`` ...) that are 40% of a tree and that no
+stage looks at. These return lists and leave the markers out. Every other node
+is returned, in the order ``ast`` gives it; `tests/test_treewalk.py` holds the
+two together.
+"""
+
+
+
+#: Fields that hold a marker, or never hold a node at all.
+_NOT_CHILDREN = frozenset(
+    {"ctx", "op", "ops", "id", "attr", "type_comment", "kind", "module", "level",
+     "conversion", "simple", "asname"}
+)
+_CHILD_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def _child_fields(kind: type[ast.AST]) -> tuple[str, ...]:
+    fields = tuple(name for name in kind._fields if name not in _NOT_CHILDREN)
+    if kind is ast.Constant:
+        fields = ()
+    _CHILD_FIELDS[kind] = fields
+    return fields
+
+
+def child_nodes(node: ast.AST) -> list[Any]:
+    """`ast.iter_child_nodes(node)` as a list, without the markers."""
+    kind = type(node)
+    fields = _CHILD_FIELDS.get(kind)
+    if fields is None:
+        fields = _child_fields(kind)
+    found: list[Any] = []
+    for name in fields:
+        value = getattr(node, name, None)
+        if type(value) is list:
+            for item in value:
+                if isinstance(item, ast.AST):
+                    found.append(item)
+        elif isinstance(value, ast.AST):
+            found.append(value)
+    return found
+
+
+def walk_tree(node: ast.AST) -> list[Any]:
+    """`ast.walk(node)` as a list, without the markers."""
+    found: list[Any] = [node]
+    for item in found:  # grows as it is read, which is what makes it a walk
+        if type(item) not in (ast.Name, ast.Constant):
+            found += child_nodes(item)
+    return found
+
+
+class TreeVisitor(ast.NodeVisitor):
+    """`ast.NodeVisitor`, looking each ``visit_X`` up once per class."""
+
+    _handlers: dict[type, Callable[..., Any] | None] = {}
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._handlers = {}
+
+    def visit(self, node: ast.AST) -> Any:
+        kind = type(node)
+        try:
+            handler = self._handlers[kind]
+        except KeyError:
+            handler = getattr(type(self), f"visit_{kind.__name__}", None)
+            if kind is ast.Constant and handler is ast.NodeVisitor.visit_Constant:
+                handler = None  # only there for names removed in Python 3.8
+            self._handlers[kind] = handler
+        if handler is None:
+            return self.generic_visit(node)
+        return handler(self, node)
+
+    def generic_visit(self, node: ast.AST) -> None:
+        for child in child_nodes(node):
+            self.visit(child)
 
 
 # ==========================================================================
@@ -5943,7 +5974,7 @@ def _relative_module(current: str, is_package: bool, level: int, mod: str) -> st
 # ---------------------------------------------------------------------------
 
 
-class _Summariser(ast.NodeVisitor):
+class _Summariser(TreeVisitor):
     """Collects definitions, imports and registries from a single module.
 
     Holds no AST nodes past the walk: everything crossing the pass boundary is
@@ -6283,7 +6314,7 @@ def _own_returns(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
 def _string_constants(node: ast.AST) -> list[str]:
     """Every string literal in a subtree, in source order."""
     out: list[str] = []
-    for child in ast.walk(node):
+    for child in walk_tree(node):
         if isinstance(child, ast.Constant) and isinstance(child.value, str):
             out.append(child.value)
     return out
@@ -6389,6 +6420,9 @@ class Resolver:
         self._unres_ordinals: dict[str, int] = {}
         self._export_cache: dict[tuple[str, str], _Binding] = {}
         self._mro_cache: dict[tuple[str, str], tuple[tuple[tuple[str, str], ...], bool]] = {}
+        self._members_cache: dict[
+            tuple[str, str], dict[str, tuple[str, tuple[str, str], bool]]
+        ] = {}
         self._scope_cache: dict[str, dict[str, _Binding]] = {}
         self._star_cache: dict[tuple[str, _ImportSpec], dict[str, _Binding]] = {}
         self._subclasses: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
@@ -6460,6 +6494,7 @@ class Resolver:
         self._unres_ordinals.clear()
         self._export_cache.clear()
         self._mro_cache.clear()
+        self._members_cache.clear()
         self._scope_cache.clear()
         self._star_cache.clear()
         self._subclasses.clear()
@@ -7244,6 +7279,9 @@ class Resolver:
 
     def _members(self, key: tuple[str, str]) -> dict[str, tuple[str, tuple[str, str], bool]]:
         """attribute name -> (element id, owning class key, is_property)."""
+        cached = self._members_cache.get(key)
+        if cached is not None:
+            return cached
         out: dict[str, tuple[str, tuple[str, str], bool]] = {}
         order, _ = self._mro(key)
         for cls_key in order:
@@ -7266,6 +7304,7 @@ class Resolver:
                     name,
                     (self._id_for(cls_key[0], info.nested_classes[name]), cls_key, False),
                 )
+        self._members_cache[key] = out
         return out
 
     def _lookup_member(
@@ -7654,7 +7693,7 @@ class _resolve__Scope:
     class_key: tuple[str, str] | None = None
 
 
-class _CallResolver(ast.NodeVisitor):
+class _CallResolver(TreeVisitor):
     """Walks one module and emits edges and unresolved records."""
 
     def __init__(self, resolver: Resolver, summary: _ModuleSum) -> None:
@@ -9881,6 +9920,15 @@ def _span_of(path: str, node: ast.AST) -> SourceSpan:
 def _src(node: ast.AST | None) -> str:
     if node is None:
         return ""
+    # Dotted names are most of what is asked for, and need no unparser.
+    names: list[str] = []
+    at: ast.AST = node
+    while type(at) is ast.Attribute:
+        names.append(at.attr)
+        at = at.value
+    if type(at) is ast.Name:
+        names.append(at.id)
+        return ".".join(reversed(names))
     try:
         return ast.unparse(node)
     except Exception:  # pragma: no cover - unparse is total for parsed trees
@@ -9926,7 +9974,7 @@ def _read_targets(node: ast.AST | None) -> tuple[str, ...]:
         if isinstance(cur, ast.Name):
             add(cur.id)
             return
-        for child in ast.iter_child_nodes(cur):
+        for child in child_nodes(cur):
             walk(child)
 
     walk(node)
@@ -9938,7 +9986,7 @@ def _call_positions(node: ast.AST | None) -> tuple[tuple[int, int], ...]:
     if node is None:
         return ()
     found = [
-        (child.lineno, child.col_offset) for child in ast.walk(node) if isinstance(child, ast.Call)
+        (child.lineno, child.col_offset) for child in walk_tree(node) if isinstance(child, ast.Call)
     ]
     return tuple(sorted(set(found)))
 
@@ -10181,7 +10229,7 @@ class _FlowBuilder:
             return handler(stmt, cur)  # type: ignore[no-any-return]
         # Default: every expression the statement evaluates, in order.
         shapes: list[_Shape] = []
-        for child in ast.iter_child_nodes(stmt):
+        for child in child_nodes(stmt):
             if isinstance(child, ast.expr):
                 cur, got = self._expr(child, cur)
                 shapes.extend(got)
@@ -10597,7 +10645,7 @@ class _FlowBuilder:
         if isinstance(node, ast.Call):
             return self._expr_call(node, cur)
         shapes: list[_Shape] = []
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, ast.expr):
                 cur, got = self._expr(child, cur)
                 shapes.extend(got)
@@ -10860,7 +10908,7 @@ def _side_effect_events(node: ast.AST) -> tuple[str, ...]:
     loop breaks.
     """
     events: list[str] = []
-    for child in ast.walk(node):
+    for child in walk_tree(node):
         if isinstance(child, (ast.Global, ast.Nonlocal, ast.Yield, ast.YieldFrom)):
             events.append("")
         elif isinstance(child, (ast.Attribute, ast.Subscript)) and isinstance(
@@ -12466,7 +12514,7 @@ class CascadeAnalyzer:
         found: set[tuple[int, int]] = set()
         tree = self._parse(path)
         if tree is not None:
-            for node in ast.walk(tree):
+            for node in walk_tree(tree):
                 if not isinstance(node, ast.Expr):
                     continue
                 value = node.value
@@ -12569,6 +12617,8 @@ class CascadeAnalyzer:
         for bucket in (*sites.values(), *callers.values()):
             bucket.sort(key=lambda e: e.id)
         sink_sites = self._sink_sites()
+        if not self._sink_ids and not sink_sites:
+            return {}, {}, {}  # nothing to reach, so nothing reaches it
 
         best: dict[str, Confidence] = {}
         via: dict[str, tuple[str, ...]] = {}
@@ -13419,7 +13469,7 @@ class _PrePass:
             node, (ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)
         ):
             return
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, ast.expr):
                 self.expr(child, ctx)
             elif isinstance(child, ast.stmt):
@@ -13436,7 +13486,7 @@ class _PrePass:
             if pattern.name:
                 self.bind(ctx, pattern.name, pattern, "variable")
             return
-        for child in ast.iter_child_nodes(pattern):
+        for child in child_nodes(pattern):
             if isinstance(child, ast.pattern):
                 self._pattern(child, ctx)
             elif isinstance(child, ast.expr):
@@ -13502,7 +13552,7 @@ class _PrePass:
             else:
                 self.expr(node.elt, child)  # type: ignore[attr-defined]
             return
-        for child_node in ast.iter_child_nodes(node):
+        for child_node in child_nodes(node):
             if isinstance(child_node, ast.expr):
                 self.expr(child_node, ctx)
             elif isinstance(child_node, ast.keyword):
@@ -13603,7 +13653,7 @@ class LineageTracer:
             _ModuleWalker(self, self._modules[module]).run()
         self._emit_mutation_through_parameters()
         self._link_config_keys()
-        self._freeze()
+        self._sort_edges()
         self._link_container_keys()
         self._freeze()
         return self.lineage_edges, self.barriers
@@ -13617,10 +13667,14 @@ class LineageTracer:
         """
         return len(self._modules)
 
+    def _sort_edges(self) -> None:
+        """`lineage_edges` in ID order. IDs are the keys here, so unique."""
+        if len(self.lineage_edges) != len(self._edges):
+            edges = self._edges
+            self.lineage_edges = tuple([edges[edge_id] for edge_id in sorted(edges)])
+
     def _freeze(self) -> None:
-        self.lineage_edges = tuple(
-            sorted(self._edges.values(), key=lambda e: (e.id, e.source_id, e.target_id))
-        )
+        self._sort_edges()
         self.barriers = tuple(sorted(self._barriers.values(), key=lambda b: b.id))
         self._build_adjacency()
 
@@ -14041,13 +14095,13 @@ class LineageTracer:
             return ""
         # A loop body is walked more than once, so most asks repeat an edge.
         key = (
-            kind.value, source_id, target_id, span.path, span.line, span.col,
-            method.value, confidence.value, note,
+            kind._value_, source_id, target_id, span.path, span.line, span.col,
+            method._value_, confidence._value_, note,
         )
         known = self._edge_ids.get(key)
         if known is not None:
             return known
-        edge_id = self._edge_ids[key] = f"@lin:{kind.value}:{_edge_hash(*key)}"
+        edge_id = self._edge_ids[key] = f"@lin:{kind._value_}:{_edge_hash(*key)}"
         if edge_id not in self._edges:
             self._edges[edge_id] = LineageEdge(
                 id=edge_id,
@@ -14586,7 +14640,7 @@ class _ModuleWalker:
                     self.env.forget(target.id)
             return
         if isinstance(node, (ast.Raise, ast.Assert)):
-            for child in ast.iter_child_nodes(node):
+            for child in child_nodes(node):
                 if isinstance(child, ast.expr):
                     self._emit_reads(self.sources(child), "guard")
             return
@@ -14608,7 +14662,7 @@ class _ModuleWalker:
             node, (ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)
         ):
             return
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, ast.stmt):
                 self.stmt(child)
             elif isinstance(child, ast.expr):
@@ -14670,7 +14724,7 @@ class _ModuleWalker:
                 self.bind_env(target_id)
                 for src in _retag(srcs, Confidence.PROBABLE, "match capture"):
                     self.emit(LineageKind.ASSIGNS, src, target_id)
-        for child in ast.iter_child_nodes(pattern):
+        for child in child_nodes(pattern):
             if isinstance(child, ast.pattern):
                 self._bind_pattern(child, srcs)
 
@@ -15170,7 +15224,7 @@ class _ModuleWalker:
                 self.sources(node.lower), self.sources(node.upper), self.sources(node.step)
             )
         collected: list[tuple[_Src, ...]] = []
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, ast.expr):
                 collected.append(self.sources(child))
         return _merge_srcs(*collected)
@@ -15946,7 +16000,7 @@ def _barrier_reason(name: str) -> str:
 
 def _is_literal_expr(node: ast.expr) -> bool:
     """True when the expression is built only from constants."""
-    for child in ast.walk(node):
+    for child in walk_tree(node):
         if isinstance(child, (ast.Name, ast.Call, ast.Attribute, ast.Subscript)):
             return False
     return True
@@ -17625,15 +17679,12 @@ MAX_MANIFEST_BYTES = 1_000_000
 #: interpreter requirements were never read, and the map said so in a way
 #: that read as "this file is not described at all".
 #:
-#: Measured on that file, on this machine, Python 3.12 (see the builder's
-#: report for the run): read 0.31 s, `ast.parse` 23.6 s, the scan's four
-#: `ast.walk` passes 3.0 s -- 30.9 s in total -- for a peak RSS of 679 MB
-#: over 895,811 AST nodes. The limit is set at 20 MB, which is that
-#: measurement plus the headroom of one more chapter of the same engine:
-#: roughly 42 s and under 1 GB, which is a cost a once-per-analysis scan
-#: can pay. It is not raised further, because `ast.parse` cost and memory
-#: both grow with the file and an analysis that is OOM-killed reports
-#: nothing at all.
+#: Measured on that file: `ast.parse` takes 23.6 s and 679 MB on its own. An
+#: `analyze` run shares one tree between stages, so there this scan costs one
+#: pass over it. The limit is 20 MB, that file plus the headroom of one more
+#: chapter of the same engine. It is not raised further, because parse time
+#: and memory both grow with the file and an analysis that is OOM-killed
+#: reports nothing at all.
 #:
 #: Card 1 has its own, separate limit for inventory (16 MB, and it did read
 #: this file). Override this one with `--max-source-mb`.
@@ -19167,16 +19218,15 @@ def _attribute_chain(node: ast.AST) -> list[str] | None:
     return None
 
 
-def _scan_source(rel_path: str, text: str) -> _FileScan:
+def _scan_source(rel_path: str, tree: ast.Module) -> _FileScan:
     """Imports, third-party attribute paths and grammar features in one file.
 
-    The file is parsed with :mod:`ast`. Nothing in it is imported, executed or
-    evaluated.
+    Nothing in the file is imported, executed or evaluated.
     """
     scan = _FileScan(path=rel_path)
-    tree = ast.parse(text)
+    nodes = walk_tree(tree)
 
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 bound = alias.asname or alias.name.split(".")[0]
@@ -19194,11 +19244,11 @@ def _scan_source(rel_path: str, text: str) -> _FileScan:
                 scan.binding_lines.setdefault(bound, node.lineno)
 
     inner: set[int] = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Attribute):
             inner.add(id(node.value))
 
-    for node in ast.walk(tree):
+    for node in nodes:
         chain: list[str] | None = None
         if isinstance(node, ast.Attribute) and id(node) not in inner:
             chain = _attribute_chain(node)
@@ -19220,7 +19270,7 @@ def _scan_source(rel_path: str, text: str) -> _FileScan:
             )
         )
 
-    for node in ast.walk(tree):
+    for node in nodes:
         feature = _feature_of(node)
         if feature is None:
             continue
@@ -19295,8 +19345,10 @@ class Dependencies:
         edges: Sequence[Edge] = (),
         reachability: Sequence[Reachability] = (),
         max_source_bytes: int = MAX_SOURCE_BYTES,
+        parse_cache: ParseCache | None = None,
     ) -> None:
         self.root = Path(root)
+        self._parse_cache = ParseCache(0) if parse_cache is None else parse_cache
         self.environment_root = Path(environment_root) if environment_root else None
         #: The per-file byte limit this run scans under. Stated in every
         #: record it causes, together with the flag that raises it.
@@ -19309,6 +19361,7 @@ class Dependencies:
         self._manifest: _ManifestReader | None = None
         self._environment: _EnvironmentReader | None = None
         self._scans: dict[str, _FileScan] | None = None
+        self._owners: dict[str, list[str]] = {}
         self._requirements: tuple[PackageRequirement, ...] | None = None
         self._installed: tuple[InstalledPackage, ...] | None = None
         self._usage: tuple[PackageUsage, ...] | None = None
@@ -19560,7 +19613,7 @@ class Dependencies:
                 )
                 continue
             try:
-                scans[rel] = _scan_source(rel, text)
+                scans[rel] = _scan_source(rel, self._parse_cache.parse(rel, text))
             except SyntaxError as exc:
                 self._unresolved.append(
                     Unresolved(
@@ -19620,6 +19673,17 @@ class Dependencies:
                 )
         return by_site
 
+    def _line_owners(self, spans: Sequence[tuple[int, int, str]]) -> list[str]:
+        """The innermost of *spans* at each line; "" where there is none.
+
+        Drawn in order of (start, longest first, id), so what is drawn last
+        over a line is the innermost span there.
+        """
+        owners = [""] * (max((end for _, end, _ in spans), default=0) + 1)
+        for start, end, element_id in sorted(spans, key=lambda s: (s[0], -s[1], s[2])):
+            owners[start : end + 1] = [element_id] * (end + 1 - start)
+        return owners
+
     def _innermost(
         self,
         containers: dict[str, list[tuple[int, int, str]]],
@@ -19632,14 +19696,11 @@ class Dependencies:
         Derived from card 1's own spans rather than by re-deriving card 1's
         naming: this card never mints an element ID.
         """
-        best: tuple[int, int, str] | None = None
-        for start, end, element_id in containers.get(path, ()):
-            if start <= line <= end:
-                if best is None or (start, -end, element_id) > (best[0], -best[1], best[2]):
-                    best = (start, end, element_id)
-        if best is not None:
-            return best[2]
-        return modules.get(path, "")
+        owners = self._owners.get(path)
+        if owners is None:
+            owners = self._owners[path] = self._line_owners(containers.get(path, ()))
+        owner = owners[line] if 0 <= line < len(owners) else ""
+        return owner or modules.get(path, "")
 
     # -- the join --------------------------------------------------------
 
@@ -41313,93 +41374,6 @@ def build_index(graph_dir: Path, target_root: Path) -> Any:
 # ---------------------------------------------------------------------------
 
 
-# ---------------------------------------------------------------------------
-# card 17 as an overlapped whole stage
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _DependencyResults:
-    """Everything card 17 answers, collected in one value.
-
-    A bundle rather than the `Dependencies` object itself: the object is built
-    inside the worker and only its ANSWERS travel, so nothing here depends on
-    a stage's internal state surviving a process boundary.
-    """
-
-    requirements: tuple[Any, ...]
-    installed: tuple[Any, ...]
-    usage: tuple[Any, ...]
-    interpreter_requirements: tuple[Any, ...]
-    findings: tuple[Any, ...]
-    unresolved: tuple[Any, ...]
-    summary: dict[str, Any]
-    doc_dependencies: dict[str, dict[str, Any]]
-
-
-class _DependenciesPayload(Payload):
-    """Card 17's whole input, sent ONCE to the one worker that runs it.
-
-    Under the `fork` start method the child inherits it and nothing is pickled
-    at all; under `spawn` it crosses once, which for one unit of work is also
-    once in total.
-    """
-
-    __slots__ = (
-        "root", "environment_root", "elements", "edges", "reachability",
-        "max_source_bytes",
-    )
-
-    def __init__(
-        self,
-        *,
-        root: str,
-        environment_root: str | None,
-        elements: tuple[Any, ...],
-        edges: tuple[Any, ...],
-        reachability: tuple[Any, ...],
-        max_source_bytes: int,
-    ) -> None:
-        self.root = root
-        self.environment_root = environment_root
-        self.elements = elements
-        self.edges = edges
-        self.reachability = reachability
-        self.max_source_bytes = max_source_bytes
-
-    def open(self) -> "_DependenciesPayload":
-        return self
-
-
-def _dependencies_unit(payload: "_DependenciesPayload", _arg: Any) -> _DependencyResults:
-    """The WHOLE of card 17, run exactly as it runs in one process.
-
-    Nothing inside the stage is split. It reads the target as text and never
-    imports, executes or unpickles any of it -- constraint 1 holds in a worker
-    exactly as it holds here.
-    """
-    dependencies = Dependencies(
-        Path(payload.root),
-        environment_root=(
-            None if payload.environment_root is None else Path(payload.environment_root)
-        ),
-        elements=payload.elements,
-        edges=payload.edges,
-        reachability=payload.reachability,
-        max_source_bytes=payload.max_source_bytes,
-    )
-    return _DependencyResults(
-        requirements=tuple(dependencies.requirements()),
-        installed=tuple(dependencies.installed()),
-        usage=tuple(dependencies.usage()),
-        interpreter_requirements=tuple(dependencies.interpreter_requirements()),
-        findings=tuple(dependencies.findings()),
-        unresolved=tuple(dependencies.unresolved()),
-        summary=dependencies.summary(),
-        doc_dependencies=dependencies.doc_dependencies(),
-    )
-
-
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
@@ -41503,17 +41477,12 @@ def analyze(
     # bytes, and on the owner's 14.8 MB single-module engine one of those is
     # 20.8s and 895,811 nodes.
     #
-    # NOT given to inventory and NOT given to dependencies, and neither is an
-    # oversight. Inventory is the first stage, so it can only ever seed the
-    # cache, never hit it -- and its file units run in a POOL as soon as a
-    # target has more than one file, where a fork would copy every held tree
-    # into every worker. Dependencies travels to its own process inside a
-    # pickled payload; a ParseCache holding live trees must never enter one
-    # (the same trap `cascade._PreOpened` documents). Both parse for
-    # themselves, exactly as they did.
+    # Inventory leaves its tree here when one file is all there is to parse.
+    # With several, they may be parsed in a pool, and a tree must never cross
+    # a process boundary (the trap `cascade._PreOpened` documents).
     parse_cache = ParseCache(parse_cache_bytes)
 
-    ingestor = Ingestor(cache_dir=cache_dir, workers=workers)
+    ingestor = Ingestor(cache_dir=cache_dir, workers=workers, parse=parse_cache.parse)
     elements, unresolved = ingestor.inventory(str(root), on_unit=bar.sub)
     summary["elements"] = len(elements)
     _stage("inventory")
@@ -41582,33 +41551,6 @@ def analyze(
     # whole, because a half-slice answering "what produces this feature" is a
     # wrong answer wearing the shape of a right one. `lineage.jsonl` is always
     # written in full, so any root not precomputed is still answerable.
-    # Card 17 STARTS HERE, in a second process, and is collected after card 4.
-    #
-    # This is the one kind of parallelism that helps a target which is a
-    # single module. Dependencies reads elements, edges and reachability --
-    # all of which exist by now -- and reads nothing card 4 produces; card 4
-    # reads nothing of card 17's. Two whole stages, neither split, running at
-    # the same time, consolidated in the same fixed order as before, so the
-    # bytes cannot move. On the owner's engine card 17 is 37.4s that card 4's
-    # 238.6s completely hides.
-    dependencies_report = pipeline.add(
-        StageReport(stage="dependencies", overlapped_with="lineage")
-    )
-    dependencies_job = BackgroundUnit(
-        _dependencies_unit,
-        _DependenciesPayload(
-            root=str(root),
-            environment_root=None if env_root is None else str(env_root),
-            elements=tuple(elements),
-            edges=tuple(edges),
-            reachability=tuple(reachability),
-            max_source_bytes=max_source_bytes,
-        ),
-        None,
-        worker_count,
-        dependencies_report,
-    )
-
     lineage_started = time.time()
     tracer = LineageTracer(root, sink_ids=tuple(sink_ids), parse_cache=parse_cache)
     lineage_edges, barriers = tracer.trace_values(elements, edges)
@@ -41659,22 +41601,39 @@ def analyze(
     )
     _stage("lineage")
 
-    # Card 17 — collected. Declared, installed and used are gathered
-    # separately and joined; with no --env the installed half is absent and
-    # every artifact and the summary say so.
-    #
-    # Consolidated HERE, at the point the serial pipeline always consolidated
-    # it, and in the same order: `unresolved` is extended after card 4 and
-    # before card 5, exactly as before, so the artifact's contents and their
-    # order are untouched by the stage having run early.
-    deps = dependencies_job.result()
-    package_requirements = deps.requirements
-    installed_packages = deps.installed
-    package_usage = deps.usage
-    interpreter_requirements = deps.interpreter_requirements
-    dependency_findings = deps.findings
-    unresolved = list(unresolved) + list(deps.unresolved)
-    summary["dependencies"] = deps.summary
+    # Card 17 — declared, installed and used packages are gathered separately
+    # and joined; with no --env the installed half is absent and every artifact
+    # and the summary say so. It reads the tree the other stages share, which
+    # is what made a process of its own (and a second parse) not worth having.
+    dependencies_started = time.time()
+    dependencies = Dependencies(
+        root,
+        environment_root=env_root,
+        elements=elements,
+        edges=edges,
+        reachability=reachability,
+        max_source_bytes=max_source_bytes,
+        parse_cache=parse_cache,
+    )
+    package_requirements = tuple(dependencies.requirements())
+    installed_packages = tuple(dependencies.installed())
+    package_usage = tuple(dependencies.usage())
+    interpreter_requirements = tuple(dependencies.interpreter_requirements())
+    dependency_findings = tuple(dependencies.findings())
+    unresolved = list(unresolved) + list(dependencies.unresolved())
+    summary["dependencies"] = dependencies.summary()
+    pipeline.add(
+        StageReport(
+            stage="dependencies",
+            requested=worker_count,
+            unit_count=1,
+            total_seconds=time.time() - dependencies_started,
+            not_parallelised_reason=(
+                "one pass over the tree the other stages already share; a "
+                "process of its own would have to parse it again"
+            ),
+        )
+    )
     _stage("dependencies")
 
     # Card 5 — findings.
@@ -41828,7 +41787,7 @@ def analyze(
         slices=slices,
         findings=findings,
         decision_sink_ids=tuple(sink_ids),
-        dependencies=deps.doc_dependencies,
+        dependencies=dependencies.doc_dependencies(),
     )
     records_report = pipeline.add(StageReport(stage="records"))
     records = builder.records(

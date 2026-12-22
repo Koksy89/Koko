@@ -63,6 +63,7 @@ from .contracts.interfaces import (
     make_id,
 )
 from .parsecache import ParseCache
+from .treewalk import TreeVisitor, walk_tree
 
 __all__ = [
     "Resolver",
@@ -407,7 +408,7 @@ def _relative_module(current: str, is_package: bool, level: int, mod: str) -> st
 # ---------------------------------------------------------------------------
 
 
-class _Summariser(ast.NodeVisitor):
+class _Summariser(TreeVisitor):
     """Collects definitions, imports and registries from a single module.
 
     Holds no AST nodes past the walk: everything crossing the pass boundary is
@@ -747,7 +748,7 @@ def _own_returns(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
 def _string_constants(node: ast.AST) -> list[str]:
     """Every string literal in a subtree, in source order."""
     out: list[str] = []
-    for child in ast.walk(node):
+    for child in walk_tree(node):
         if isinstance(child, ast.Constant) and isinstance(child.value, str):
             out.append(child.value)
     return out
@@ -853,6 +854,9 @@ class Resolver:
         self._unres_ordinals: dict[str, int] = {}
         self._export_cache: dict[tuple[str, str], _Binding] = {}
         self._mro_cache: dict[tuple[str, str], tuple[tuple[tuple[str, str], ...], bool]] = {}
+        self._members_cache: dict[
+            tuple[str, str], dict[str, tuple[str, tuple[str, str], bool]]
+        ] = {}
         self._scope_cache: dict[str, dict[str, _Binding]] = {}
         self._star_cache: dict[tuple[str, _ImportSpec], dict[str, _Binding]] = {}
         self._subclasses: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
@@ -924,6 +928,7 @@ class Resolver:
         self._unres_ordinals.clear()
         self._export_cache.clear()
         self._mro_cache.clear()
+        self._members_cache.clear()
         self._scope_cache.clear()
         self._star_cache.clear()
         self._subclasses.clear()
@@ -1708,6 +1713,9 @@ class Resolver:
 
     def _members(self, key: tuple[str, str]) -> dict[str, tuple[str, tuple[str, str], bool]]:
         """attribute name -> (element id, owning class key, is_property)."""
+        cached = self._members_cache.get(key)
+        if cached is not None:
+            return cached
         out: dict[str, tuple[str, tuple[str, str], bool]] = {}
         order, _ = self._mro(key)
         for cls_key in order:
@@ -1730,6 +1738,7 @@ class Resolver:
                     name,
                     (self._id_for(cls_key[0], info.nested_classes[name]), cls_key, False),
                 )
+        self._members_cache[key] = out
         return out
 
     def _lookup_member(
@@ -2118,7 +2127,7 @@ class _Scope:
     class_key: tuple[str, str] | None = None
 
 
-class _CallResolver(ast.NodeVisitor):
+class _CallResolver(TreeVisitor):
     """Walks one module and emits edges and unresolved records."""
 
     def __init__(self, resolver: Resolver, summary: _ModuleSum) -> None:

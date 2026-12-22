@@ -60,6 +60,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 from .parallel import Payload, StageReport, resolve_workers, run_stage
 from .parsecache import ParseCache
+from .treewalk import child_nodes, walk_tree
 from .contracts.interfaces import (
     CFGBlock,
     CFGEdge,
@@ -316,6 +317,15 @@ def _span_of(path: str, node: ast.AST) -> SourceSpan:
 def _src(node: ast.AST | None) -> str:
     if node is None:
         return ""
+    # Dotted names are most of what is asked for, and need no unparser.
+    names: list[str] = []
+    at: ast.AST = node
+    while type(at) is ast.Attribute:
+        names.append(at.attr)
+        at = at.value
+    if type(at) is ast.Name:
+        names.append(at.id)
+        return ".".join(reversed(names))
     try:
         return ast.unparse(node)
     except Exception:  # pragma: no cover - unparse is total for parsed trees
@@ -361,7 +371,7 @@ def _read_targets(node: ast.AST | None) -> tuple[str, ...]:
         if isinstance(cur, ast.Name):
             add(cur.id)
             return
-        for child in ast.iter_child_nodes(cur):
+        for child in child_nodes(cur):
             walk(child)
 
     walk(node)
@@ -373,7 +383,7 @@ def _call_positions(node: ast.AST | None) -> tuple[tuple[int, int], ...]:
     if node is None:
         return ()
     found = [
-        (child.lineno, child.col_offset) for child in ast.walk(node) if isinstance(child, ast.Call)
+        (child.lineno, child.col_offset) for child in walk_tree(node) if isinstance(child, ast.Call)
     ]
     return tuple(sorted(set(found)))
 
@@ -616,7 +626,7 @@ class _FlowBuilder:
             return handler(stmt, cur)  # type: ignore[no-any-return]
         # Default: every expression the statement evaluates, in order.
         shapes: list[_Shape] = []
-        for child in ast.iter_child_nodes(stmt):
+        for child in child_nodes(stmt):
             if isinstance(child, ast.expr):
                 cur, got = self._expr(child, cur)
                 shapes.extend(got)
@@ -1032,7 +1042,7 @@ class _FlowBuilder:
         if isinstance(node, ast.Call):
             return self._expr_call(node, cur)
         shapes: list[_Shape] = []
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, ast.expr):
                 cur, got = self._expr(child, cur)
                 shapes.extend(got)
@@ -1295,7 +1305,7 @@ def _side_effect_events(node: ast.AST) -> tuple[str, ...]:
     loop breaks.
     """
     events: list[str] = []
-    for child in ast.walk(node):
+    for child in walk_tree(node):
         if isinstance(child, (ast.Global, ast.Nonlocal, ast.Yield, ast.YieldFrom)):
             events.append("")
         elif isinstance(child, (ast.Attribute, ast.Subscript)) and isinstance(
@@ -2901,7 +2911,7 @@ class CascadeAnalyzer:
         found: set[tuple[int, int]] = set()
         tree = self._parse(path)
         if tree is not None:
-            for node in ast.walk(tree):
+            for node in walk_tree(tree):
                 if not isinstance(node, ast.Expr):
                     continue
                 value = node.value
@@ -3004,6 +3014,8 @@ class CascadeAnalyzer:
         for bucket in (*sites.values(), *callers.values()):
             bucket.sort(key=lambda e: e.id)
         sink_sites = self._sink_sites()
+        if not self._sink_ids and not sink_sites:
+            return {}, {}, {}  # nothing to reach, so nothing reaches it
 
         best: dict[str, Confidence] = {}
         via: dict[str, tuple[str, ...]] = {}

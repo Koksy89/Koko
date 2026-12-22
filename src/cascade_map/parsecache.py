@@ -15,9 +15,8 @@ WHY IN-PROCESS ONLY
     with 75 MB returned per unit, which is why ``_CFG_POOL_ENABLED`` is False.
     The same trap is documented on :class:`~.cascade._PreOpened`. So a
     :class:`ParseCache` is never sent to a pool: a worker would get a *copy*
-    that diverges silently. Stages that genuinely run elsewhere (inventory's
-    file workers, and the dependencies stage when it is overlapped into a
-    second process) keep parsing for themselves, and that is correct.
+    that diverges silently. Inventory's file workers, which genuinely run
+    elsewhere, keep parsing for themselves, and that is correct.
 
 WHY IT IS BOUNDED
     The measured cost of holding one tree for that 14.6 MB module is 0.62 GB
