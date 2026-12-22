@@ -57,7 +57,9 @@ import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from enum import StrEnum
+from json.encoder import encode_basestring_ascii as _quoted
 from typing import Any
 
 from .contracts.interfaces import canonical_dumps
@@ -617,6 +619,52 @@ JSONL_CHUNK_RECORDS = 5_000
 JSONL_MIN_RECORDS_FOR_POOL = 20_000
 
 
+class _Unusual(Exception):
+    """A value `_encode` does not handle; `canonical_dumps` decides it."""
+
+
+_FIELD_NAMES: dict[type, tuple[tuple[str, str], ...]] = {}
+
+
+def _encode(node: Any) -> str:
+    """`canonical_dumps(node)`, for the types artifact records are made of.
+
+    The contract serialiser copies each record three times (its float check,
+    `asdict`, then `json`), and that was most of the write stage. This writes
+    the same text in one pass. Anything it does not recognise, a float
+    included, raises `_Unusual` so the contract serialiser still has the only
+    say on it.
+    """
+    kind = type(node)
+    if kind is str:
+        return _quoted(node)
+    if node is None:
+        return "null"
+    if kind is int:
+        return repr(node)
+    if kind is bool:
+        return "true" if node else "false"
+    if kind is tuple or kind is list:
+        return f"[{','.join([_encode(item) for item in node])}]"
+    names = _FIELD_NAMES.get(kind)
+    if names is None:
+        if isinstance(node, StrEnum):
+            return _quoted(node)
+        if kind is dict:
+            if any(type(key) is not str for key in node):
+                raise _Unusual
+            pairs = [f"{_quoted(key)}:{_encode(node[key])}" for key in sorted(node)]
+            return f"{{{','.join(pairs)}}}"
+        if kind is set or kind is frozenset:
+            return _encode(sorted(node))
+        if not hasattr(kind, "__dataclass_fields__"):
+            raise _Unusual
+        names = _FIELD_NAMES[kind] = tuple(
+            (f"{_quoted(name)}:", name) for name in sorted(f.name for f in fields(kind))
+        )
+    return f"{{{','.join([label + _encode(getattr(node, name)) for label, name in names])}}}"
+
+
 class _JsonlPayload(Payload):
     """Every artifact's records, sent ONCE per worker.
 
@@ -644,17 +692,20 @@ def _jsonl_unit(
     A record is never split across chunks: half a JSON object is not a record,
     and an artifact holding one would be wrong rather than merely untidy.
 
-    Returns ``(sort key, row)`` pairs. The sort key is read back out of the
-    rendered row exactly as `canonical_jsonl` reads it, so the ordering cannot
-    drift from the contract's serialiser by taking a shortcut through the
-    record object.
+    Returns ``(sort key, row)`` pairs, the tuple `canonical_jsonl` sorts by.
     """
     name, start, stop = arg
     sort_key = payload.sort_key
     out: list[tuple[Any, str]] = []
     for record in payload.groups[name][start:stop]:
-        row = canonical_dumps(record)
-        out.append((json.loads(row).get(sort_key, ""), row))
+        try:
+            row = _encode(record)
+        except _Unusual:
+            row = canonical_dumps(record)
+        key = getattr(record, sort_key, None)
+        if type(key) is not str:
+            key = json.loads(row).get(sort_key, "")
+        out.append((key, row))
     return out
 
 

@@ -21,6 +21,8 @@ the only command that ever needs the owner's explicit approval.
 from __future__ import annotations
 
 import argparse
+import functools
+import gc
 import hashlib
 import json
 import platform
@@ -29,7 +31,7 @@ import time
 from dataclasses import dataclass
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
 from cascade_map import __version__
 from cascade_map.cascade import CascadeAnalyzer
@@ -570,6 +572,33 @@ def _dependencies_unit(payload: "_DependenciesPayload", _arg: Any) -> _Dependenc
     )
 
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _without_gc(function: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Run *function* with the cycle collector paused.
+
+    An analysis builds millions of small objects that all stay alive until it
+    ends, and the collector re-reads the lot every time they grow: half of the
+    lineage stage on a 14 MB target. Next to nothing here is cyclic, and
+    ordinary reference counting still frees the rest at once.
+    """
+
+    @functools.wraps(function)
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        was_on = gc.isenabled()
+        gc.disable()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            if was_on:
+                gc.enable()
+
+    return run
+
+
+@_without_gc
 def analyze(
     root: Path,
     out_dir: Path,

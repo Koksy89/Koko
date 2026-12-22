@@ -26,8 +26,7 @@ def _git(*args: str) -> str:
 @pytest.mark.skipif(not (REPO / ".git").exists(), reason="not a git checkout")
 def test_every_built_file_in_dist_is_tracked() -> None:
     built = sorted(p.name for p in DIST.glob("*.py"))
-    if not built:
-        pytest.skip("nothing built yet")
+    assert built, "dist/ holds no built file; the deliverable is meant to be committed"
     tracked = set(_git("ls-files", "dist/").split())
     for name in built:
         assert f"dist/{name}" in tracked, (

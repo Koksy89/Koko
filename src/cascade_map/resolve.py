@@ -841,6 +841,7 @@ class Resolver:
         self.max_traced_targets = max_traced_targets
         self.max_candidates = max_candidates
 
+        self._function_index: dict[str, tuple[str, _FuncSum]] | None = None
         self._elements: dict[str, Element] = {}
         self._by_qual: dict[tuple[str, str, int], Element] = {}
         self._by_name: dict[str, list[str]] = defaultdict(list)
@@ -881,6 +882,19 @@ class Resolver:
         self._stats["unresolved"] = len(unresolved)
         return edges, unresolved
 
+    def _function_of(self, element_id: str) -> tuple[str, _FuncSum] | None:
+        """The function with this ID, and its module; the first in sorted order.
+
+        Indexed on first use, which is after `_summarise` has found them all.
+        """
+        if self._function_index is None:
+            index: dict[str, tuple[str, _FuncSum]] = {}
+            for module in sorted(self._modules):
+                for _, func in sorted(self._modules[module].funcs.items()):
+                    index.setdefault(func.element_id, (module, func))
+            self._function_index = index
+        return self._function_index.get(element_id)
+
     def module_count(self) -> int:
         """How many modules the last :meth:`resolve` walked.
 
@@ -898,6 +912,7 @@ class Resolver:
     # -- setup ----------------------------------------------------------
 
     def _reset(self) -> None:
+        self._function_index = None
         self._elements.clear()
         self._by_qual.clear()
         self._by_name.clear()
@@ -3846,39 +3861,36 @@ class _CallResolver(ast.NodeVisitor):
 
     def _return_binding(self, callee: _Binding) -> _Binding:
         """Type of a factory function's result: annotation first, body second."""
-        for module in sorted(self.r._modules):
-            summary = self.r._modules[module]
-            for qualname in sorted(summary.funcs):
-                func = summary.funcs[qualname]
-                if func.element_id != callee.target_id:
-                    continue
-                if func.returns:
-                    key = self.r._class_key_from_text(func.returns, module)
-                    if key is not None:
-                        return _Binding(
-                            kind=_BKind.INSTANCE,
-                            class_key=key,
-                            target_id=self.r._class_element(key),
-                            method=Method.DATAFLOW,
-                            confidence=Confidence.PROBABLE,
-                            note="from return annotation",
-                        )
-                keys = set()
-                for text in func.return_exprs:
-                    binding = self.r._binding_from_assign_text(module, text)
-                    if binding.kind is _BKind.INSTANCE and binding.class_key is not None:
-                        keys.add(binding.class_key)
-                if len(keys) == 1:
-                    key = keys.pop()
-                    return _Binding(
-                        kind=_BKind.INSTANCE,
-                        class_key=key,
-                        target_id=self.r._class_element(key),
-                        method=Method.DATAFLOW,
-                        confidence=Confidence.PROBABLE,
-                        note="factory returns a single class",
-                    )
-                return _UNKNOWN_BINDING
+        found = self.r._function_of(callee.target_id)
+        if found is None:
+            return _UNKNOWN_BINDING
+        module, func = found
+        if func.returns:
+            key = self.r._class_key_from_text(func.returns, module)
+            if key is not None:
+                return _Binding(
+                    kind=_BKind.INSTANCE,
+                    class_key=key,
+                    target_id=self.r._class_element(key),
+                    method=Method.DATAFLOW,
+                    confidence=Confidence.PROBABLE,
+                    note="from return annotation",
+                )
+        keys = set()
+        for text in func.return_exprs:
+            binding = self.r._binding_from_assign_text(module, text)
+            if binding.kind is _BKind.INSTANCE and binding.class_key is not None:
+                keys.add(binding.class_key)
+        if len(keys) == 1:
+            key = keys.pop()
+            return _Binding(
+                kind=_BKind.INSTANCE,
+                class_key=key,
+                target_id=self.r._class_element(key),
+                method=Method.DATAFLOW,
+                confidence=Confidence.PROBABLE,
+                note="factory returns a single class",
+            )
         return _UNKNOWN_BINDING
 
     def _eval_str(self, node: ast.AST) -> _StrVal:

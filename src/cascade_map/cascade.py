@@ -1327,22 +1327,35 @@ def _cascade_chain_of(
 ) -> dict[str, tuple[int, int]]:
     """Number the steps of each ``if``/``elif`` chain, for the record."""
     out: dict[str, tuple[int, int]] = {}
-    for parent in ast.walk(node):
-        if not isinstance(parent, ast.If):
+    if not branches:
+        return out
+    at: dict[tuple[int, int | None], list[_BranchShape]] = {}
+    for shape in branches:
+        at.setdefault((shape.span.line, shape.span.col), []).append(shape)
+    # An `if` is a statement, so only statements are searched. Each `elif` is
+    # numbered with the chain it belongs to and not again as a shorter chain.
+    counted: set[int] = set()
+    stack: list[ast.AST] = [node]
+    while stack:
+        parent = stack.pop()
+        for part in ("body", "orelse", "finalbody", "handlers", "cases"):
+            inner = getattr(parent, part, None)
+            if isinstance(inner, list):
+                stack.extend(inner)
+        if not isinstance(parent, ast.If) or id(parent) in counted:
             continue
         chain: list[ast.If] = [parent]
         current = parent
         while len(current.orelse) == 1 and isinstance(current.orelse[0], ast.If):
             current = current.orelse[0]
             chain.append(current)
+            counted.add(id(current))
         if len(chain) < 2:
             continue
-        spans = {(_span_of(path, c).line, _span_of(path, c).col) for c in chain}
-        ordered = sorted(spans)
-        for shape in branches:
-            key = (shape.span.line, shape.span.col)
-            if key in spans and shape.block_id not in out:
-                out[shape.block_id] = (ordered.index(key) + 1, len(ordered))
+        ordered = sorted({(_span_of(path, c).line, _span_of(path, c).col) for c in chain})
+        for position, key in enumerate(ordered, start=1):
+            for shape in at.get(key, ()):
+                out.setdefault(shape.block_id, (position, len(ordered)))
     return out
 
 

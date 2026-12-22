@@ -77,6 +77,7 @@ import builtins as _builtins
 import hashlib
 from collections import deque
 from dataclasses import dataclass, field, replace
+from json.encoder import encode_basestring_ascii as _quoted
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -203,8 +204,23 @@ def _stronger(first: Confidence, second: Confidence) -> Confidence:
     return second if combine(first, second) == first else first
 
 
-def _short_hash(payload: object) -> str:
-    return hashlib.sha256(canonical_dumps(payload).encode("ascii")).hexdigest()[:16]
+def _edge_hash(
+    kind: str, source: str, target: str, path: str, line: int, col: int | None,
+    method: str, confidence: str, note: str,
+) -> str:
+    """The first 16 hex digits of the SHA-256 of ``canonical_dumps`` of these.
+
+    Written out by hand because it runs once per edge and the general
+    serialiser was a quarter of this stage. The bytes hashed are the contract
+    serialiser's own; `test_edge_hash_matches_the_contract_serialiser` holds
+    the two together, since every edge ID depends on it.
+    """
+    text = (
+        f'{{"col":{"null" if col is None else col},"confidence":"{confidence}",'
+        f'"kind":"{kind}","line":{line},"method":"{method}","note":{_quoted(note)},'
+        f'"path":{_quoted(path)},"source":{_quoted(source)},"target":{_quoted(target)}}}'
+    )
+    return hashlib.sha256(text.encode("ascii")).hexdigest()[:16]
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -223,6 +239,7 @@ class _Src:
 
 
 def _merge_srcs(*groups: Iterable[_Src]) -> tuple[_Src, ...]:
+    """The union of *groups* by id, sorted by id, keeping the stronger of two."""
     best: dict[str, _Src] = {}
     for group in groups:
         for src in group:
@@ -232,7 +249,9 @@ def _merge_srcs(*groups: Iterable[_Src]) -> tuple[_Src, ...]:
             elif _stronger(current.confidence, src.confidence) == src.confidence:
                 if src.confidence != current.confidence:
                     best[src.id] = src
-    return tuple(sorted(best.values()))
+    if len(best) < 2:
+        return tuple(best.values())
+    return tuple([best[key] for key in sorted(best)])
 
 
 def _retag(srcs: Iterable[_Src], confidence: Confidence, note: str) -> tuple[_Src, ...]:
@@ -242,6 +261,67 @@ def _retag(srcs: Iterable[_Src], confidence: Confidence, note: str) -> tuple[_Sr
             for s in srcs
         )
     )
+
+
+_EnvKey = tuple[str, str]
+
+
+class _Env:
+    """Which definitions of each name reach this point.
+
+    A function starts from everything visible around it but only ever changes
+    its own names, so it gets an empty layer over the enclosing one instead of
+    a copy of it. Branches and loops then copy and merge one function's names
+    rather than the whole module's. An empty tuple means "not bound here",
+    which is how a deleted name hides the one beneath it.
+    """
+
+    __slots__ = ("base", "own")
+
+    def __init__(
+        self, base: "_Env | None" = None,
+        own: dict[_EnvKey, tuple[str, ...]] | None = None,
+    ) -> None:
+        self.base = base
+        self.own: dict[_EnvKey, tuple[str, ...]] = {} if own is None else own
+
+    def get(self, key: _EnvKey) -> tuple[str, ...]:
+        layer: _Env | None = self
+        while layer is not None:
+            found = layer.own.get(key)
+            if found is not None:
+                return found
+            layer = layer.base
+        return ()
+
+    def copy(self) -> "_Env":
+        return _Env(self.base, dict(self.own))
+
+    def merged(self, other: "_Env") -> "_Env":
+        """What reaches a point that both envs lead to. Same enclosing layer."""
+        own = dict(self.own)
+        if self.own != other.own:
+            for key, right in other.own.items():
+                left = own.get(key)
+                if left is None:
+                    left = self.base.get(key) if self.base is not None else ()
+                own[key] = left if left == right else tuple(sorted({*left, *right}))
+            base = self.base
+            for key, left in self.own.items():
+                if key not in other.own:
+                    right = base.get(key) if base is not None else ()
+                    if right != left:
+                        own[key] = tuple(sorted({*left, *right}))
+        return _Env(self.base, own)
+
+    def forget(self, name: str) -> None:
+        """``del name``: unbound in every scope from here on."""
+        layer: _Env | None = self
+        gone: set[_EnvKey] = set()
+        while layer is not None:
+            gone.update(key for key in layer.own if key[1] == name)
+            layer = layer.base
+        self.own.update(dict.fromkeys(gone, ()))
 
 
 # --------------------------------------------------------------------------
@@ -287,20 +367,28 @@ class _ModuleInfo:
     counter: dict[tuple[str, str], int] = field(default_factory=dict)
 
 
-def _declared(body: Sequence[ast.stmt], kind: type) -> frozenset[str]:
-    """Names declared ``global``/``nonlocal`` anywhere in a scope body."""
-    names: set[str] = set()
+def _declared(body: Sequence[ast.stmt]) -> tuple[frozenset[str], frozenset[str]]:
+    """Names declared ``global`` and ``nonlocal`` anywhere in a scope body.
+
+    Both are statements, so only the places a statement can sit are searched;
+    expressions, which are most of a tree, cannot hold one.
+    """
+    names: tuple[set[str], set[str]] = (set(), set())
     stack: list[ast.AST] = list(body)
     while stack:
         node = stack.pop()
-        if isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-        ):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        if isinstance(node, kind):
-            names.update(node.names)  # type: ignore[attr-defined]
-        stack.extend(ast.iter_child_nodes(node))
-    return frozenset(names)
+        if isinstance(node, ast.Global):
+            names[0].update(node.names)
+        elif isinstance(node, ast.Nonlocal):
+            names[1].update(node.names)
+        else:
+            for part in ("body", "orelse", "finalbody", "handlers", "cases"):
+                inner = getattr(node, part, None)
+                if isinstance(inner, list):
+                    stack.extend(inner)
+    return frozenset(names[0]), frozenset(names[1])
 
 
 class _PrePass:
@@ -384,14 +472,15 @@ class _PrePass:
         self, ctx: _ScopeCtx, name: str, element_id: str, kind: str,
         body: Sequence[ast.stmt],
     ) -> _ScopeCtx:
+        global_names, nonlocal_names = _declared(body)
         return _ScopeCtx(
             key=f"{ctx.key}.{name}" if ctx.key else name,
             kind=kind,
             element_id=element_id,
             class_id=element_id if kind == "class" else ctx.class_id,
             parent=ctx,
-            global_names=_declared(body, ast.Global),
-            nonlocal_names=_declared(body, ast.Nonlocal),
+            global_names=global_names,
+            nonlocal_names=nonlocal_names,
         )
 
     def _element_id_for(self, ctx: _ScopeCtx, name: str, ordinal: int) -> str:
@@ -640,6 +729,12 @@ class LineageTracer:
         self.barriers: tuple[Barrier, ...] = ()
         self.unresolved: list[Unresolved] = []
         self._edges: dict[str, LineageEdge] = {}
+        self._edge_ids: dict[
+            tuple[str, str, str, str, int, int | None, str, str, str], str
+        ] = {}
+        #: Counts changes to the shared facts below that a set's size does not
+        #: show. See `walk_state`.
+        self._rebinds = 0
         self._barriers: dict[str, Barrier] = {}
         self._modules: dict[str, _ModuleInfo] = {}
         self._elements: dict[str, Element] = {}
@@ -1119,18 +1214,15 @@ class LineageTracer:
             # in-place change is different: MUTATES self is how `y += 1` is
             # recorded, and dropping it would lose the write.
             return ""
-        payload = {
-            "kind": str(kind),
-            "source": source_id,
-            "target": target_id,
-            "path": span.path,
-            "line": span.line,
-            "col": span.col,
-            "method": str(method),
-            "confidence": str(confidence),
-            "note": note,
-        }
-        edge_id = f"@lin:{kind}:{_short_hash(payload)}"
+        # A loop body is walked more than once, so most asks repeat an edge.
+        key = (
+            kind.value, source_id, target_id, span.path, span.line, span.col,
+            method.value, confidence.value, note,
+        )
+        known = self._edge_ids.get(key)
+        if known is not None:
+            return known
+        edge_id = self._edge_ids[key] = f"@lin:{kind.value}:{_edge_hash(*key)}"
         if edge_id not in self._edges:
             self._edges[edge_id] = LineageEdge(
                 id=edge_id,
@@ -1173,6 +1265,16 @@ class LineageTracer:
                 description=description,
             )
         return barrier_id
+
+    def walk_state(self) -> tuple[int, int, int, int]:
+        """Changes whenever anything a statement's walk READS here changes.
+
+        The sets only grow, so their sizes stand for their contents.
+        """
+        return (
+            len(self._frame_defs), len(self._key_nodes), len(self._established),
+            self._rebinds,
+        )
 
     def note_feature(self, name: str) -> str:
         self._feature_names.add(name)
@@ -1253,54 +1355,110 @@ class LineageTracer:
                     node_id[len(container) + 1 : -1]
                 ] = node_id
         fed = {edge.target_id for edge in self.lineage_edges}
+        orphans: dict[str, list[tuple[str, str]]] = {}
         for container in sorted(keys_by_container):
-            orphans = sorted(
+            missing = sorted(
                 (key, node_id)
                 for key, node_id in keys_by_container[container].items()
                 if node_id not in fed
             )
-            if not orphans:
-                continue
-            for source in self._ancestor_containers(container, carriers):
-                for key, node_id in orphans:
-                    origin = keys_by_container.get(source, {}).get(key)
-                    if origin is None or origin == node_id:
+            if missing:
+                orphans[container] = missing
+        if not orphans:
+            return
+        spans = self._first_spans()
+        wanted = {key for missing in orphans.values() for key, _ in missing}
+        givers = sorted(c for c, keys in keys_by_container.items() if wanted & keys.keys())
+        holders: dict[str, int] = {}
+        for bit, container in enumerate(givers):
+            for key in wanted & keys_by_container[container].keys():
+                holders[key] = holders.get(key, 0) | (1 << bit)
+        reaching = self._containers_reaching(orphans, givers, carriers)
+        for container, missing in orphans.items():
+            for key, node_id in missing:
+                found = reaching[container] & holders.get(key, 0)
+                while found:
+                    lowest = found & -found
+                    found ^= lowest
+                    source = givers[lowest.bit_length() - 1]
+                    origin = keys_by_container[source][key]
+                    if origin == node_id:
                         continue
                     self.add_edge(
                         LineageKind.CONTAINER_WRITE,
                         origin,
                         node_id,
-                        self._elements_span(container),
+                        spans.get(container) or SourceSpan(path="", line=0),
                         Method.DATAFLOW,
                         Confidence.PROBABLE,
                         f"the container holding {key!r} reached this scope from "
                         f"{source}",
                     )
 
-    def _ancestor_containers(
-        self, container: str, carriers: set[LineageKind]
-    ) -> tuple[str, ...]:
-        """Containers whose value can reach *container*, nearest first."""
-        seen = {container}
-        found: list[str] = []
-        queue: deque[str] = deque([container])
-        while queue:
-            node = queue.popleft()
-            for source, edge_id in self._in.get(node, ()):
-                if self._edges[edge_id].kind not in carriers or source in seen:
-                    continue
-                seen.add(source)
-                queue.append(source)
-                if source in self._container_keys:
-                    found.append(source)
-        return tuple(found)
+    def _containers_reaching(
+        self, starts: Iterable[str], givers: Sequence[str], carriers: set[LineageKind]
+    ) -> dict[str, int]:
+        """For each start, the *givers* whose value can reach it, as a bit set.
 
-    def _elements_span(self, node_id: str) -> SourceSpan:
+        One pass over the graph for every start together, where a search per
+        start would cross the same graph once per container. Nodes on a cycle
+        all reach each other, so each cycle is settled as a unit (Tarjan), and
+        a unit is finished only after everything upstream of it.
+        """
+        edges = self._edges
+        upstream: dict[str, list[str]] = {}
+        for edge in edges.values():
+            if edge.kind in carriers:
+                upstream.setdefault(edge.target_id, []).append(edge.source_id)
+        own = {container: 1 << bit for bit, container in enumerate(givers)}
+        reach: dict[str, int] = {}
+        order: dict[str, int] = {}
+        low: dict[str, int] = {}
+        open_nodes: list[str] = []
+        for start in starts:
+            if start in order:
+                continue
+            order[start] = low[start] = len(order)
+            open_nodes.append(start)
+            work = [(start, iter(upstream.get(start, ())))]
+            while work:
+                node, sources = work[-1]
+                for source in sources:
+                    if source not in order:
+                        order[source] = low[source] = len(order)
+                        open_nodes.append(source)
+                        work.append((source, iter(upstream.get(source, ()))))
+                        break
+                    if source not in reach:  # still open: part of this cycle
+                        low[node] = min(low[node], order[source])
+                else:
+                    work.pop()
+                    if work:
+                        parent = work[-1][0]
+                        low[parent] = min(low[parent], low[node])
+                    if low[node] == order[node]:
+                        unit = []
+                        while True:
+                            member = open_nodes.pop()
+                            unit.append(member)
+                            if member == node:
+                                break
+                        bits = 0
+                        for member in unit:
+                            bits |= own.get(member, 0)
+                            for source in upstream.get(member, ()):
+                                bits |= reach.get(source, 0)
+                        reach.update(dict.fromkeys(unit, bits))
+        return reach
+
+    def _first_spans(self) -> dict[str, SourceSpan]:
+        """Each node's span, from the first edge that touches it and has one."""
+        spans: dict[str, SourceSpan] = {}
         for edge in self.lineage_edges:
-            if edge.target_id == node_id or edge.source_id == node_id:
-                if edge.span is not None:
-                    return edge.span
-        return SourceSpan(path="", line=0)
+            if edge.span is not None:
+                spans.setdefault(edge.target_id, edge.span)
+                spans.setdefault(edge.source_id, edge.span)
+        return spans
 
     # -- cross-module lookups ---------------------------------------------
 
@@ -1407,7 +1565,11 @@ class _ModuleWalker:
     def __init__(self, tracer: LineageTracer, info: _ModuleInfo) -> None:
         self.t = tracer
         self.mod = info
-        self.env: dict[tuple[str, str], tuple[str, ...]] = {}
+        self.env = _Env()
+        #: Loop bodies already walked: what they started from and ended with.
+        self._walked: dict[
+            int, list[tuple[object, _Env | None, dict[_EnvKey, tuple[str, ...]], _Env]]
+        ] = {}
         self.scopes: list[_WalkScope] = [
             _WalkScope(key="", kind="module", element_id=info.module)
         ]
@@ -1445,7 +1607,7 @@ class _ModuleWalker:
         meta = self.mod.def_meta.get(node_id)
         if meta is None:
             return
-        self.env[(meta.scope_key, meta.name)] = (node_id,)
+        self.env.own[(meta.scope_key, meta.name)] = (node_id,)
 
     def emit(
         self, kind: LineageKind, src: _Src, target_id: str, *,
@@ -1468,34 +1630,26 @@ class _ModuleWalker:
         for stmt in stmts:
             self.stmt(stmt)
 
-    def _merge_env(
-        self,
-        left: dict[tuple[str, str], tuple[str, ...]],
-        right: dict[tuple[str, str], tuple[str, ...]],
-    ) -> dict[tuple[str, str], tuple[str, ...]]:
-        if left == right:
-            # Nothing was bound on one side of the branch or loop that was not
-            # bound identically on the other, which is the usual case. The
-            # per-key union below would rebuild every tuple unchanged; dict
-            # equality settles it in C.
-            return dict(left)
-        merged = dict(left)
-        # Every value in an env is a sorted tuple of distinct ids: the only
-        # place an env entry is written outside this method binds a single id,
-        # and this method re-sorts and de-duplicates. So when a key is absent
-        # from `left`, or carries a tuple equal to `right`'s, the union below
-        # would rebuild the tuple it already has. The two branches are skipped,
-        # not approximated -- on a single-module target the two envs being
-        # merged are near-identical copies and almost every key takes one.
-        get = merged.get
-        missing = object()
-        for key, value in right.items():
-            current = get(key, missing)
-            if current is value or current is missing or current == value:
-                merged[key] = value
-                continue
-            merged[key] = tuple(sorted(set(current) | set(value)))
-        return merged
+    def _loop_body(self, body: Sequence[ast.stmt]) -> None:
+        """Walk a loop body, unless this exact walk has been done before.
+
+        Each loop walks its body twice, so without this a body five loops deep
+        is walked 32 times. A walk is decided by the definitions reaching it,
+        the conditions around it and the tracer's shared facts. When all three
+        are as they were at an earlier walk of the same body, it could only
+        emit the same edges again, so its known outcome is taken instead.
+        """
+        state = (self.t.walk_state(), tuple(self.guards))
+        seen = self._walked.setdefault(id(body), [])
+        for earlier, base, start, end in seen:
+            if base is self.env.base and earlier == state and start == self.env.own:
+                self.env = end.copy()
+                return
+        start = dict(self.env.own)
+        base = self.env.base
+        self.block(body)
+        seen.append((state, base, start, self.env.copy()))
+        del seen[:-4]
 
     # -- statements --------------------------------------------------------
 
@@ -1533,34 +1687,34 @@ class _ModuleWalker:
                 _retag(iterable, Confidence.PROBABLE, "element of iterable"),
                 node.iter,
             )
-            before = dict(self.env)
-            self.block(node.body)
-            self.block(node.body)  # second pass picks up loop-carried definitions
-            self.env = self._merge_env(self.env, before)
+            before = self.env.copy()
+            self._loop_body(node.body)
+            self._loop_body(node.body)  # second pass: loop-carried definitions
+            self.env = self.env.merged(before)
             self.block(node.orelse)
             return
         if isinstance(node, ast.While):
             guard = self.sources(node.test)
             self._emit_reads(guard, "loop condition")
-            before = dict(self.env)
+            before = self.env.copy()
             self.guards.append(guard)
-            self.block(node.body)
-            self.block(node.body)
+            self._loop_body(node.body)
+            self._loop_body(node.body)
             self.guards.pop()
-            self.env = self._merge_env(self.env, before)
+            self.env = self.env.merged(before)
             self.block(node.orelse)
             return
         if isinstance(node, ast.If):
             guard = self.sources(node.test)
             self._emit_reads(guard, "branch condition")
-            before = dict(self.env)
+            before = self.env.copy()
             self.guards.append(guard)
             self.block(node.body)
-            after_body = dict(self.env)
-            self.env = dict(before)
+            after_body = self.env.copy()
+            self.env = before.copy()
             self.block(node.orelse)
             self.guards.pop()
-            self.env = self._merge_env(after_body, self.env)
+            self.env = after_body.merged(self.env)
             return
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
@@ -1570,22 +1724,22 @@ class _ModuleWalker:
             self.block(node.body)
             return
         if isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
-            before = dict(self.env)
+            before = self.env.copy()
             self.block(node.body)  # type: ignore[attr-defined]
-            after_body = dict(self.env)
-            merged = self._merge_env(before, after_body)
+            after_body = self.env.copy()
+            merged = before.merged(after_body)
             results = [after_body]
             for handler in node.handlers:  # type: ignore[attr-defined]
-                self.env = dict(merged)
+                self.env = merged.copy()
                 if handler.name:
                     handler_id = self.node_id(handler)
                     if handler_id:
                         self.bind_env(handler_id)
                 self.block(handler.body)
-                results.append(dict(self.env))
+                results.append(self.env.copy())
             self.env = results[0]
             for extra in results[1:]:
-                self.env = self._merge_env(self.env, extra)
+                self.env = self.env.merged(extra)
             self.block(node.orelse)  # type: ignore[attr-defined]
             self.block(node.finalbody)  # type: ignore[attr-defined]
             return
@@ -1604,8 +1758,7 @@ class _ModuleWalker:
         if isinstance(node, ast.Delete):
             for target in node.targets:
                 if isinstance(target, ast.Name):
-                    for key in [k for k in self.env if k[1] == target.id]:
-                        self.env.pop(key, None)
+                    self.env.forget(target.id)
             return
         if isinstance(node, (ast.Raise, ast.Assert)):
             for child in ast.iter_child_nodes(node):
@@ -1615,16 +1768,16 @@ class _ModuleWalker:
         if isinstance(node, ast.Match):
             subject = self.sources(node.subject)
             self._emit_reads(subject, "match subject")
-            before = dict(self.env)
+            before = self.env.copy()
             results = []
             for case in node.cases:
-                self.env = dict(before)
+                self.env = before.copy()
                 self._bind_pattern(case.pattern, subject)
                 self.block(case.body)
-                results.append(dict(self.env))
+                results.append(self.env.copy())
             self.env = results[0] if results else before
             for extra in results[1:]:
-                self.env = self._merge_env(self.env, extra)
+                self.env = self.env.merged(extra)
             return
         if isinstance(
             node, (ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)
@@ -1705,7 +1858,7 @@ class _ModuleWalker:
         self._emit_defaults(node.args)
         scope_key, element_id = self.mod.scope_of_node.get(id(node), ("", def_id))
         saved_env = self.env
-        self.env = dict(self.env)
+        self.env = _Env(saved_env)
         self.scopes.append(
             _WalkScope(
                 key=scope_key, kind="function", element_id=element_id,
@@ -1794,7 +1947,10 @@ class _ModuleWalker:
         self._classify_target(target_id, target.id, value, srcs)
         self.bind_env(target_id)
         if isinstance(value, ast.Name) and srcs:
-            self.t._alias_of[target_id] = tuple(sorted(src.id for src in srcs))
+            roots = tuple(sorted(src.id for src in srcs))
+            if self.t._alias_of.get(target_id) != roots:
+                self.t._alias_of[target_id] = roots
+                self.t._rebinds += 1
         for src in srcs:
             kind = src.kind or LineageKind.ASSIGNS
             self.emit(kind, src, target_id)
@@ -1899,7 +2055,10 @@ class _ModuleWalker:
             self.t._frame_defs.add(target_id)
         for src in srcs:
             if src.id.endswith(_INSTANCE):
-                self.t._instance_of[target_id] = src.id[: -len(_INSTANCE)]
+                class_id = src.id[: -len(_INSTANCE)]
+                if self.t._instance_of.get(target_id) != class_id:
+                    self.t._instance_of[target_id] = class_id
+                    self.t._rebinds += 1
             if src.id in self.t._frame_defs:
                 self.t._frame_defs.add(target_id)
 
@@ -1955,7 +2114,10 @@ class _ModuleWalker:
         else:
             node_id = key_id(container_id, key)
             self.t._key_nodes.add(node_id)
-        self.t._container_keys.setdefault(container_id, set()).add(node_id)
+        keys = self.t._container_keys.setdefault(container_id, set())
+        if node_id not in keys:
+            keys.add(node_id)
+            self.t._rebinds += 1
         return node_id
 
     def _is_frame(self, node_id: str) -> bool:
@@ -2248,7 +2410,7 @@ class _ModuleWalker:
         if not scope_key:
             return ()
         saved = self.env
-        self.env = dict(self.env)
+        self.env = _Env(saved)
         self.scopes.append(
             _WalkScope(
                 key=scope_key, kind="lambda", element_id=element_id,

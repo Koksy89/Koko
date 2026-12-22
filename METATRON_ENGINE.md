@@ -77,6 +77,9 @@ with `--workers 4`:
 | First ever run on an engine | about 4 min 48 s |
 | Every run after that | about **4 min 25 s** |
 
+Those two were measured on version 1.1.1. Version 1.2.0 has not been timed on Amun yet; on
+a stand-in file of the same size it took about half as long, with identical output.
+
 A small engine is seconds. The figures above are for a single 14.6 MB file, which is the
 hard case: most of that time is one unavoidable read of your source, and parallel workers
 cannot split a single file. If your run is much slower than this, read section 7 — the

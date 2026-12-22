@@ -14,6 +14,37 @@ Versions before 1.0.0 all reported `0.0.0` and cannot be told apart.
 
 ---
 
+## 1.2.0 — the same map in about half the time
+
+The output is unchanged: every artifact is byte-identical to 1.1.1 on four
+targets, including a 14.4 MB single file of 895,522 syntax nodes. That file
+stands in for the owner's engine, which was not available to time.
+
+| Target, 4 workers | 1.1.1 | 1.2.0 |
+|---|---|---|
+| 14.4 MB single file, repeat run | 128s | 68s |
+| nested parameter loops, 5 deep | 9.2s | 3.2s |
+| dictionaries passed between 1,200 functions | 24.4s | 3.9s |
+
+More workers could not help: one file is one task. The time was repeated work.
+
+- A loop body was walked twice per level, so five nested loops meant 32 walks.
+  A walk that could only repeat itself is now skipped.
+- Every function and branch copied the whole module's table of names. Each
+  function now has its own layer.
+- Dictionary keys were linked with one search of the whole graph per
+  dictionary. It is now one pass for all of them.
+- Finding a function by ID scanned every function, once per call.
+- Python's cycle collector re-read millions of live objects as they grew. It
+  is paused during `analyze`.
+- Artifact rows are written in one pass instead of three copies.
+
+Peak memory rises about 5% (3.64 GB to 3.83 GB on the 14.4 MB file).
+
+Also new: `tools/task_manager_2.py`, a standalone work-sharing pool.
+
+---
+
 ## 1.1.1 — named Metatron_Engine_Prototype_v1
 
 The owner named the tool. The built file is now
